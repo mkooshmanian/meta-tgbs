@@ -231,6 +231,25 @@ running. The command returns the shell's exit status. A paused domain must be
 resumed before attaching. If the main process exits, the existing supervisor
 cleans up the domain, including attached shells.
 
+Inside a container, `tgbsctl kill --self` terminates its PID namespace,
+including PID 1, the caller, and attached shells.
+The equivalent C API is `tgbs_domain_kill_self()` in `<tgbs/domain.h>`;
+it returns only on failure, with `-1` and `errno`. Both require `CAP_SYS_BOOT`
+in the PID namespace's owning user namespace (retained for root by the runtime).
+The supervisor then removes the domain
+and its runtime markers, retaining persistent storage as usual.
+
+This operation uses Linux's namespace-local `reboot(POWER_OFF)`, which forcibly
+terminates the namespace rather than powering off the machine. Before calling
+it, the library validates `/proc/self/ns/pid` as a PID namespace handle and
+refuses the initial PID namespace with `EPERM`, using Linux's public
+`PID_NS_INIT_INO` identifier. The supervisor observes SIGINT (CLI status 130),
+as specified for this namespace operation. There is no target argument, new
+mount, supervisor request, or fallback to host controls. All of cgroupfs
+remains read-only. Named controls such as `tgbsctl kill OTHER` remain host
+operations. If an application creates nested PID namespaces, only the calling
+namespace and its descendants are terminated.
+
 `run --bind SOURCE:DESTINATION[:ro|rw]` shares an existing host file or directory
 with the container. Both paths must be absolute; missing parent directories
 and a destination mountpoint of the appropriate type are created automatically.

@@ -31,7 +31,7 @@ void usage(const char *prog)
 		"  %s attach NAME\n"
 		"  %s list\n"
 		"  %s inspect NAME\n"
-		"  %s kill NAME\n"
+		"  %s kill NAME|--self\n"
 		"  %s pause NAME\n"
 		"  %s resume NAME\n"
 		"  %s set NAME runtime-us VALUE_US[,VALUE_US...]\n"
@@ -73,6 +73,7 @@ void usage(const char *prog)
 		"           Exiting this shell leaves the main process running.\n"
 		"  inspect  Show the state, temporal contract, and processes for NAME.\n"
 		"  kill     Kill every process in NAME. The run supervisor then cleans up.\n"
+		"           --self kills only the calling container, including attached shells.\n"
 		"  pause    Freeze every process in NAME.\n"
 		"  resume   Unfreeze every process in NAME.\n"
 		"  set      Change one value of NAME's temporal contract.\n"
@@ -118,7 +119,7 @@ static int dispatch(int argc, char **argv)
 	}
 	if (strcmp(argv[1], "kill") == 0) {
 		if (argc != 3) {
-			fprintf(stderr, "tgbsctl: ERROR - kill requires exactly one NAME\n");
+			fprintf(stderr, "tgbsctl: ERROR - kill requires exactly one NAME or --self\n");
 			usage(argv[0]);
 			return 2;
 		}

@@ -81,6 +81,13 @@ int tgbs_domain_exec(const char *name, const tgbs_exec_spec_t *spec,
                      tgbs_exit_status_t *status);
 
 int tgbs_domain_kill(const char *name);
+/* Terminate the caller's PID namespace, including PID 1 and attached
+ * executions, using namespace-local reboot(POWER_OFF). Requires CAP_SYS_BOOT
+ * in the namespace's owning user namespace (root by default). Never returns
+ * on success; returns -1 with errno on failure. Refuses the initial PID
+ * namespace with EPERM. The run supervisor performs normal domain cleanup;
+ * its wait status reports SIGINT, as specified for namespace POWER_OFF. */
+int tgbs_domain_kill_self(void);
 int tgbs_domain_pause(const char *name);
 int tgbs_domain_resume(const char *name);
 int tgbs_domain_set_runtime(const char *name, uint64_t runtime_us);

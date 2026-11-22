@@ -11,14 +11,24 @@
 #include "internal.h"
 
 #include <errno.h>
+#include <fcntl.h>
+#include <linux/magic.h>
+#include <linux/nsfs.h>
+#include <sched.h>
 #include <stdio.h>
 #include <stdlib.h>
 #include <string.h>
 #include <sys/stat.h>
+#include <sys/ioctl.h>
+#include <sys/reboot.h>
+#include <sys/vfs.h>
 #include <unistd.h>
 
 #define FREEZE_RETRIES 500
 #define FREEZE_RETRY_US 10000
+
+/* PID_NS_INIT_INO in Linux's nsfs UAPI, also for older libc headers. */
+#define INITIAL_PIDNS_INO ((ino_t)0xEFFFFFFCU)
 
 static int require_domain(const char *name)
 {
@@ -78,6 +88,36 @@ int tgbs_domain_kill(const char *name)
 	}
 
 	return cgroup_kill(name);
+}
+
+int tgbs_domain_kill_self(void)
+{
+	struct statfs fs;
+	struct stat st;
+	int fd = open("/proc/self/ns/pid", O_RDONLY | O_CLOEXEC);
+	if (fd < 0) {
+		return -1;
+	}
+
+	/* Fail closed if procfs does not give us a real PID namespace handle.
+	 * PID namespace membership cannot change during a process's lifetime. */
+	int error = 0;
+	if (fstatfs(fd, &fs) != 0 || fstat(fd, &st) != 0) {
+		error = errno;
+	} else if (fs.f_type != NSFS_MAGIC || ioctl(fd, NS_GET_NSTYPE) != CLONE_NEWPID) {
+		error = EINVAL;
+	} else if (st.st_ino == INITIAL_PIDNS_INO) {
+		error = EPERM;
+	}
+	close(fd);
+	if (error) {
+		errno = error;
+		return -1;
+	}
+
+	/* In a child PID namespace this forcibly terminates its init and all
+	 * remaining processes. It never powers off or restarts the machine. */
+	return reboot(RB_POWER_OFF);
 }
 
 static int freeze_domain(const char *name, int freeze)

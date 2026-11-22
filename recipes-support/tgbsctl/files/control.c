@@ -15,6 +15,10 @@
 
 int cmd_kill(const char *name)
 {
+    if (!strcmp(name, "--self")) {
+        tgbs_domain_kill_self();
+        return cli_error("kill own domain");
+    }
     if (tgbs_domain_kill(name)) return cli_error("kill domain");
     printf("tgbsctl: killed all processes in %s\n", name);
     return 0;
