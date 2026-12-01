@@ -25,7 +25,7 @@ struct tgbs_sampling_channel {
 	int endpoint_fd;
 	tgbs_channel_direction_t direction;
 	size_t max_message_size;
-	uint64_t refresh_period_ns;
+	uint64_t refresh_period_ns; /* TGBS_CONTRACT_REFRESH_INFINITE disables expiration. */
 };
 
 static int monotonic_ns(uint64_t *now)
@@ -149,7 +149,10 @@ int tgbs_sampling_channel_open(const char *name,
 	if (channel->lifetime_fd < 0)
 		goto error;
 	channel->max_message_size = (size_t)contract.max_message_size;
-	channel->refresh_period_ns = (uint64_t)contract.refresh_period_us * 1000;
+	/* Contract validation bounds finite periods by UINT64_MAX / 1000.
+	 * Preserve the infinite sentinel without multiplying it. */
+	channel->refresh_period_ns = contract.refresh_period_us == TGBS_CONTRACT_REFRESH_INFINITE ?
+		TGBS_CONTRACT_REFRESH_INFINITE : (uint64_t)contract.refresh_period_us * 1000;
 	if (tgbs_comm_make_path(path, sizeof(path), name, "/endpoint") != 0)
 		goto error;
 	channel->endpoint_fd = open(path, O_RDONLY | O_DIRECTORY | O_CLOEXEC | O_NOFOLLOW);
@@ -288,7 +291,8 @@ int tgbs_sampling_channel_read(tgbs_sampling_channel_t *channel,
 		errno = EPROTO;
 		goto error;
 	}
-	*validity = now - timestamp < channel->refresh_period_ns ?
+	*validity = channel->refresh_period_ns == TGBS_CONTRACT_REFRESH_INFINITE ||
+		now - timestamp < channel->refresh_period_ns ?
 		TGBS_SAMPLING_VALID : TGBS_SAMPLING_INVALID;
 	close(fd);
 	return 0;

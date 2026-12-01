@@ -157,9 +157,11 @@ static int write_contract(const char *name, const struct tgbs_channel_contract *
 		}
 	}
 
-	if (!failed && contract->type == TGBS_CONTRACT_SAMPLING &&
-		fprintf(file, "refresh_period_us=%llu\n", contract->refresh_period_us) < 0) {
-		failed = 1;
+	if (!failed && contract->type == TGBS_CONTRACT_SAMPLING) {
+		if (contract->refresh_period_us == TGBS_CONTRACT_REFRESH_INFINITE)
+			failed = fprintf(file, "refresh_period_us=-1\n") < 0;
+		else
+			failed = fprintf(file, "refresh_period_us=%llu\n", contract->refresh_period_us) < 0;
 	}
 
 	if (!failed && fflush(file) != 0) {

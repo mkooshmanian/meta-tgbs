@@ -475,8 +475,11 @@ tgbsctl channel create \
 ```
 
 Sampling accepts between 1 and 64 distinct destinations and requires a positive
-refresh period in microseconds, common to all subscribers. The period must fit
-in a 64-bit nanosecond duration. Queuing accepts exactly one destination and
+refresh period in microseconds or `-1` for no expiration, common to all subscribers.
+A finite period must fit in a 64-bit nanosecond duration. Use
+`--refresh-period-us -1` with `tgbsctl`, or `"refresh_period_us": -1` in the
+launcher JSON configuration. In the C API, set `refresh_period_us` to
+`TGBS_CHANNEL_REFRESH_INFINITE` (`UINT64_MAX`). Queuing accepts exactly one destination and
 rejects a refresh period. Both types support message sizes up to
 `INT_MAX - 32` bytes.
 
@@ -509,7 +512,9 @@ Reads do not consume the message or refresh its timestamp.
 
 A read succeeds with `TGBS_SAMPLING_VALID` when the message age is strictly
 less than `refresh_period_us`. An expired message remains readable, with
-`TGBS_SAMPLING_INVALID`. Before the first publication, reads return `ENODATA`.
+`TGBS_SAMPLING_INVALID`. With `refresh_period_us` set to `-1`, published messages
+never expire and reads return `TGBS_SAMPLING_VALID` regardless of their age.
+Before the first publication, reads return `ENODATA`.
 A buffer that is too small returns `EMSGSIZE` and the required message length;
 the stored value is unchanged. Invalid file sizes or timestamps return
 `EPROTO`. Read on a source or write on a destination returns `EINVAL`.
@@ -534,8 +539,9 @@ tgbs_sampling_channel_close(rx);
 ```
 
 Closing a handle does not remove the last value, including when the producer
-exits. The value expires according to its timestamp. Failed writes before
-publication preserve the previous value. A process killed while preparing a
+exits. The value expires according to its timestamp unless the refresh period
+is `-1`. Failed writes before publication preserve the previous value.
+A process killed while preparing a
 publication may leave a `.sample.tmp-` file; deleting an unused channel removes
 its sample and reserved temporary files. Unrelated endpoint files are not
 removed. Channel data lives under `/run` and is volatile across reboots.

@@ -131,7 +131,8 @@ int tgbs_contract_validate(const struct tgbs_channel_contract *contract)
 			goto invalid;
 	} else if (contract->type == TGBS_CONTRACT_SAMPLING) {
 		if (contract->refresh_period_us == 0 ||
-		    contract->refresh_period_us > UINT64_MAX / 1000)
+		    (contract->refresh_period_us != TGBS_CONTRACT_REFRESH_INFINITE &&
+		     contract->refresh_period_us > UINT64_MAX / 1000))
 			goto invalid;
 	} else {
 		goto invalid;
@@ -222,7 +223,10 @@ int tgbs_contract_read(const char *root, const char *name,
 				goto invalid;
 			seen |= 64U;
 		} else if (strcmp(key, "refresh_period_us") == 0 && !(seen & 128U)) {
-			if (tgbs_contract_parse_positive(value, &contract->refresh_period_us) != 0)
+			if (strcmp(value, "-1") == 0)
+				contract->refresh_period_us = TGBS_CONTRACT_REFRESH_INFINITE;
+			else if (tgbs_contract_parse_positive(value, &contract->refresh_period_us) != 0 ||
+				 contract->refresh_period_us == TGBS_CONTRACT_REFRESH_INFINITE)
 				goto invalid;
 			seen |= 128U;
 		} else {

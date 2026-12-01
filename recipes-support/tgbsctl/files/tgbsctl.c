@@ -85,7 +85,7 @@ void usage(const char *prog)
 		"           TYPE is required: queuing or sampling.\n"
 		"           Queuing requires exactly one destination.\n"
 		"           Sampling requires REFRESH_PERIOD in microseconds and allows\n"
-		"           up to 64 distinct destinations.\n",
+		"           up to 64 distinct destinations. Use -1 to disable expiration.\n",
 		prog, prog, prog, prog, prog, prog, prog, prog, prog, prog,
 		prog, prog, prog, prog, prog, prog, prog, "/sys/fs/cgroup");
 }

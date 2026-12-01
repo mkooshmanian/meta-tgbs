@@ -102,6 +102,21 @@ static int bool_field(struct json_object *object, const char *key,
 	return 0;
 }
 
+static int refresh_field(struct json_object *object, const char *where, uint64_t *out)
+{
+	struct json_object *value;
+	if (!json_object_object_get_ex(object, "refresh_period_us", &value))
+		return 0;
+	if (json_object_is_type(value, json_type_int) &&
+		json_object_get_int64(value) == -1) {
+		*out = TGBS_CHANNEL_REFRESH_INFINITE;
+		return 0;
+	}
+	if (positive(value, out))
+		return invalid(where, "refresh_period_us", "expected a positive integer or -1");
+	return 0;
+}
+
 static int limit_field(struct json_object *object, const char *key,
 	const char *where, tgbs_limit_t *out)
 {
@@ -261,7 +276,7 @@ static int parse_channel(struct json_object *object, const char *where,
 		string_field(object, "type", 1, where, &type) ||
 		string_field(object, "source", 1, where, &spec->source) ||
 		number_field(object, "max_message_size", 1, where, &spec->max_message_size) ||
-		number_field(object, "refresh_period_us", 0, where, &spec->refresh_period_us) ||
+		refresh_field(object, where, &spec->refresh_period_us) ||
 		field(object, "destinations", json_type_array, 1, where, &destinations))
 		return -1;
 	if (!strcmp(type, "queuing"))
@@ -281,7 +296,9 @@ static int parse_channel(struct json_object *object, const char *where,
 	if (spec->max_message_size > INT_MAX - 32 ||
 		(spec->type == TGBS_CHANNEL_QUEUING && spec->refresh_period_us) ||
 		(spec->type == TGBS_CHANNEL_SAMPLING &&
-		 (!spec->refresh_period_us || spec->refresh_period_us > UINT64_MAX / 1000)))
+		 (!spec->refresh_period_us ||
+		  (spec->refresh_period_us != TGBS_CHANNEL_REFRESH_INFINITE &&
+		   spec->refresh_period_us > UINT64_MAX / 1000))))
 		return invalid(where, NULL, "invalid message size or refresh period for channel type");
 	const char **entries = calloc(spec->destination_count, sizeof(*entries));
 	if (!entries)

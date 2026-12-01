@@ -11,6 +11,8 @@ extern "C" {
 
 #define TGBS_CHANNEL_NAME_SIZE 64
 #define TGBS_CHANNEL_MAX_DESTINATIONS 64
+/* Sampling sentinel; written as -1 in CLI, JSON and contracts. */
+#define TGBS_CHANNEL_REFRESH_INFINITE UINT64_MAX
 
 typedef enum {
     TGBS_CHANNEL_QUEUING = 1,

@@ -48,7 +48,11 @@ static int create_channel(int argc, char **argv)
             else goto invalid;
             break;
         case 'm': if (cli_u64(optarg, &spec.max_message_size, 1)) goto invalid; break;
-        case 'r': if (cli_u64(optarg, &spec.refresh_period_us, 1)) goto invalid; break;
+        case 'r':
+            if (!strcmp(optarg, "-1")) spec.refresh_period_us = TGBS_CHANNEL_REFRESH_INFINITE;
+            else if (cli_u64(optarg, &spec.refresh_period_us, 1) ||
+                     spec.refresh_period_us == TGBS_CHANNEL_REFRESH_INFINITE) goto invalid;
+            break;
         default: goto invalid;
         }
     }
@@ -72,8 +76,12 @@ static int list_channels(void)
     for (size_t i = 0; i < count; i++) {
         tgbs_channel_info_t *info = &channels[i];
         char refresh[32] = "-";
-        if (info->type == TGBS_CHANNEL_SAMPLING)
-            snprintf(refresh, sizeof(refresh), "%" PRIu64, info->refresh_period_us);
+        if (info->type == TGBS_CHANNEL_SAMPLING) {
+            if (info->refresh_period_us == TGBS_CHANNEL_REFRESH_INFINITE)
+                strcpy(refresh, "-1");
+            else
+                snprintf(refresh, sizeof(refresh), "%" PRIu64, info->refresh_period_us);
+        }
         printf("%-20s %-8s %-20s %-12" PRIu64 " %-12s %-8s %-8s ", info->name,
             tgbs_channel_type_name(info->type), info->source, info->max_message_size,
             refresh, info->open_handles < 0 ? "?" : info->open_handles ? "yes" : "no",
@@ -94,8 +102,12 @@ static int inspect_channel(const char *name)
            tgbs_channel_type_name(info.type), info.generation, info.source);
     print_destinations(&info);
     putchar('\n');
-    if (info.type == TGBS_CHANNEL_SAMPLING)
-        printf("Refresh period:   %" PRIu64 " us\n", info.refresh_period_us);
+    if (info.type == TGBS_CHANNEL_SAMPLING) {
+        if (info.refresh_period_us == TGBS_CHANNEL_REFRESH_INFINITE)
+            printf("Refresh period:   -1 (infinite)\n");
+        else
+            printf("Refresh period:   %" PRIu64 " us\n", info.refresh_period_us);
+    }
     printf("Max message size: %" PRIu64 " bytes\nOpen handles:     %s\n",
         info.max_message_size, info.open_handles < 0 ? "unknown" : info.open_handles ? "yes" : "no");
     printf("%s   %s\n", info.type == TGBS_CHANNEL_QUEUING ? "Channel socket:" : "Sample file:   ",

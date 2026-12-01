@@ -35,6 +35,7 @@ int tgbs_sampling_channel_write(tgbs_sampling_channel_t *channel,
  * using the contract's refresh_period_us and CLOCK_MONOTONIC. The message is
  * VALID only when its age is strictly less than the refresh period. An expired
  * message remains readable: the call succeeds with INVALID.
+ * With refresh_period_us=-1, published messages never expire and return VALID.
  * An empty port returns -1/ENODATA and INVALID. A too-small buffer returns
  * -1/EMSGSIZE and the required length, without changing the stored value.
  * Malformed samples return EPROTO. On failure, validity is INVALID.

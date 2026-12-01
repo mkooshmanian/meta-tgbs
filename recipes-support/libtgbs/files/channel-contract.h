@@ -3,11 +3,13 @@
 #define TGBS_CHANNEL_CONTRACT_H
 
 #include <stddef.h>
+#include <stdint.h>
 
 #define TGBS_CONTRACT_FORMAT 2
 #define TGBS_CONTRACT_NAME_SIZE 64
 #define TGBS_CONTRACT_DOMAIN_SIZE 256
 #define TGBS_CONTRACT_MAX_DESTINATIONS 64
+#define TGBS_CONTRACT_REFRESH_INFINITE UINT64_MAX
 
 /* Canonical host participant and its accepted alias; reserved domain names. */
 #define HOST_PARTICIPANT "host"
