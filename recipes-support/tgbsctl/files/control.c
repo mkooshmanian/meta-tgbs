@@ -20,7 +20,7 @@ int cmd_kill(const char *name)
         return cli_error("kill own domain");
     }
     if (tgbs_domain_kill(name)) return cli_error("kill domain");
-    printf("tgbsctl: killed all processes in %s\n", name);
+    printf("tgbsctl: stopped %s\n", name);
     return 0;
 }
 
@@ -29,6 +29,14 @@ int cmd_freeze(const char *name, int freeze)
     int rc = freeze ? tgbs_domain_pause(name) : tgbs_domain_resume(name);
     if (rc) return cli_error(freeze ? "pause domain" : "resume domain");
     printf("tgbsctl: %s %s\n", freeze ? "paused" : "resumed", name);
+    return 0;
+}
+
+int cmd_reset(const char *name, int keep)
+{
+    if (tgbs_domain_reset(name, keep ? TGBS_RESET_KEEP : 0))
+        return cli_error("reset domain");
+    printf("tgbsctl: reset %s with %s resource contract\n", name, keep ? "current" : "initial");
     return 0;
 }
 

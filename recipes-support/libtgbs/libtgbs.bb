@@ -9,6 +9,7 @@ SRC_URI = " \
     file://run.c file://exec.c file://rootfs.c file://bind.c file://channel.c \
     file://cpu-runtime.c file://cpu-runtime.h \
     file://domain-contract.c file://domain-contract.h \
+    file://domain-control.c file://domain-control.h \
     file://channel-contract.c file://channel-contract.h \
     file://queuing-format.h file://sampling-format.h \
     file://exports.map file://tgbs.pc \
@@ -24,7 +25,7 @@ do_compile() {
         -Wl,-soname,libtgbs.so.0 -Wl,--version-script=exports.map \
         -o libtgbs.so.0.1.0 \
         cgroup.c control.c observe.c run.c exec.c rootfs.c bind.c \
-        channel.c cpu-runtime.c domain-contract.c channel-contract.c
+        channel.c cpu-runtime.c domain-contract.c domain-control.c channel-contract.c
 }
 
 do_install() {

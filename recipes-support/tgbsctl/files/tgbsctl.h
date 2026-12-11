@@ -24,6 +24,7 @@ int cmd_attach(const char *name);
 int cmd_list(void);
 int cmd_inspect(const char *name);
 int cmd_kill(const char *name);
+int cmd_reset(const char *name, int keep);
 int cmd_freeze(const char *name, int freeze);
 int cmd_set(const char *name, const char *field, const char *text);
 int cmd_channel(int argc, char **argv);

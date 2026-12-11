@@ -32,6 +32,7 @@ void usage(const char *prog)
 		"  %s list\n"
 		"  %s inspect NAME\n"
 		"  %s kill NAME|--self\n"
+		"  %s reset NAME [--keep]\n"
 		"  %s pause NAME\n"
 		"  %s resume NAME\n"
 		"  %s set NAME runtime-us VALUE_US[,VALUE_US...]\n"
@@ -74,6 +75,9 @@ void usage(const char *prog)
 		"  inspect  Show the state, temporal contract, and processes for NAME.\n"
 		"  kill     Kill every process in NAME. The run supervisor then cleans up.\n"
 		"           --self kills only the calling container, including attached shells.\n"
+		"  reset    Restart NAME's entrypoint with its initial resource contract.\n"
+		"           --keep uses the current contract, saved before stopping processes.\n"
+		"           On startup failure, retain reset_failed for retry or kill.\n"
 		"  pause    Freeze every process in NAME.\n"
 		"  resume   Unfreeze every process in NAME.\n"
 		"  set      Change one value of NAME's temporal contract.\n"
@@ -87,7 +91,7 @@ void usage(const char *prog)
 		"           Sampling requires REFRESH_PERIOD in microseconds and allows\n"
 		"           up to 64 distinct destinations. Use -1 to disable expiration.\n",
 		prog, prog, prog, prog, prog, prog, prog, prog, prog, prog,
-		prog, prog, prog, prog, prog, prog, prog, "/sys/fs/cgroup");
+		prog, prog, prog, prog, prog, prog, prog, prog, "/sys/fs/cgroup");
 }
 
 static int dispatch(int argc, char **argv)
@@ -132,6 +136,17 @@ static int dispatch(int argc, char **argv)
 			return 2;
 		}
 		return cmd_freeze(argv[2], strcmp(argv[1], "pause") == 0);
+	}
+	if (strcmp(argv[1], "reset") == 0) {
+		if (argc == 3 && strcmp(argv[2], "--keep") != 0)
+			return cmd_reset(argv[2], 0);
+		if (argc == 4 && strcmp(argv[2], "--keep") == 0 && strcmp(argv[3], "--keep") != 0)
+			return cmd_reset(argv[3], 1);
+		if (argc == 4 && strcmp(argv[3], "--keep") == 0 && strcmp(argv[2], "--keep") != 0)
+			return cmd_reset(argv[2], 1);
+		fprintf(stderr, "tgbsctl: ERROR - reset requires NAME and optional --keep\n");
+		usage(argv[0]);
+		return 2;
 	}
 	if (strcmp(argv[1], "set") == 0) {
 		if (argc != 5) {

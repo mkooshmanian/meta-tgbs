@@ -84,6 +84,8 @@ int cmd_inspect(const char *name)
     unsigned int flags = info->available;
     printf("Name:        %s\nState:       %s\nMain PID:    %d\n", info->name,
            tgbs_domain_state_name(info->state), info->main_pid);
+    if (info->reset_errno)
+        printf("Reset error: %s (%d)\n", strerror(info->reset_errno), info->reset_errno);
     printf("Default runtime: %lld us\nPeriod:      %lld us\n",
         flags & TGBS_INFO_CONTRACT ? (long long)info->default_runtime_us : -1,
         flags & TGBS_INFO_CONTRACT ? (long long)info->period_us : -1);

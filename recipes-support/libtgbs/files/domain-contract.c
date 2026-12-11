@@ -158,7 +158,7 @@ invalid:
 	return -1;
 }
 
-int domain_contract_read(const char *name, struct domain_contract *contract)
+static int read_contract(const char *name, const char *filename, struct domain_contract *contract)
 {
 	static const char *const keys[] = {
 		"format", "runtime_us", "period_us", "cpus", "reclaim", "memory_max", "pids_max"
@@ -176,7 +176,7 @@ int domain_contract_read(const char *name, struct domain_contract *contract)
 		errno = EINVAL;
 		return -1;
 	}
-	if (domain_path(RUN_ROOT, name, "contract", path) != 0)
+	if (domain_path(RUN_ROOT, name, filename, path) != 0)
 		return -1;
 	fd = open(path, O_RDONLY | O_CLOEXEC | O_NOFOLLOW | O_NONBLOCK);
 	if (fd < 0)
@@ -284,7 +284,8 @@ fail:
 	return -1;
 }
 
-int domain_contract_write(const char *name, const struct domain_contract *contract)
+static int write_contract(const char *name, const char *filename, const char *tempname,
+			  int replace, const struct domain_contract *contract)
 {
 	char temporary[PATH_MAX], final[PATH_MAX], memory_max[32], pids_max[32];
 	int fd, saved;
@@ -298,8 +299,8 @@ int domain_contract_write(const char *name, const struct domain_contract *contra
 		return -1;
 	format_limit(contract->memory_max, memory_max);
 	format_limit(contract->pids_max, pids_max);
-	if (domain_path(RUN_ROOT, name, "contract.tmp", temporary) != 0 ||
-	    domain_path(RUN_ROOT, name, "contract", final) != 0)
+	if (domain_path(RUN_ROOT, name, tempname, temporary) != 0 ||
+	    domain_path(RUN_ROOT, name, filename, final) != 0)
 		return -1;
 	fd = open(temporary, O_WRONLY | O_CREAT | O_EXCL | O_CLOEXEC | O_NOFOLLOW, 0600);
 	if (fd < 0)
@@ -325,6 +326,8 @@ int domain_contract_write(const char *name, const struct domain_contract *contra
 		goto fail;
 	if (fclose(file) != 0)
 		return -1;
+	if (replace)
+		return rename(temporary, final);
 	/* A hard link publishes the complete, read-only inode without replacing
 	 * an existing initial contract. /run metadata lives on one filesystem. */
 	if (link(temporary, final) != 0)
@@ -336,4 +339,109 @@ fail:
 	fclose(file);
 	errno = saved;
 	return -1;
+}
+
+int domain_contract_read(const char *name, struct domain_contract *contract)
+{
+	return read_contract(name, "contract", contract);
+}
+
+int domain_contract_read_saved(const char *name, struct domain_contract *contract)
+{
+	return read_contract(name, "contract.saved", contract);
+}
+
+int domain_contract_write(const char *name, const struct domain_contract *contract)
+{
+	return write_contract(name, "contract", "contract.tmp", 0, contract);
+}
+
+int domain_contract_save(const char *name, const struct domain_contract *contract)
+{
+	int result = write_contract(name, "contract.saved", "contract.saved.tmp", 1, contract);
+	int saved = errno;
+	char temporary[PATH_MAX];
+
+	if (result != 0 && domain_path(RUN_ROOT, name, "contract.saved.tmp", temporary) == 0)
+		unlink(temporary);
+	errno = saved;
+	return result;
+}
+
+static int apply_limit(const char *name, const char *filename, tgbs_limit_t limit)
+{
+	char path[PATH_MAX], value[32], actual[32];
+
+	format_limit(limit, value);
+	if (domain_path(CG_ROOT, name, filename, path) != 0 ||
+	    write_text(path, value) != 0 || read_text(path, actual, sizeof(actual)) != 0)
+		return -1;
+	if (strcmp(value, actual) != 0) {
+		errno = EIO;
+		return -1;
+	}
+	return 0;
+}
+
+int domain_contract_apply(const char *name, const struct domain_contract *contract)
+{
+	char path[PATH_MAX], runtime_path[PATH_MAX], text[64], effective[TGBS_CPU_LIST_SIZE];
+	struct domain_contract actual = { 0 };
+	struct cpu_list cpus = { 0 };
+	tgbs_domain_spec_t spec = { .name = name, .cpus = contract->cpus };
+	int equal;
+
+	if (validate_contract(contract) != 0)
+		return -1;
+	/* On a fresh cgroup, install overrides with a zero default first. This
+	 * avoids temporarily reserving the default on CPUs with smaller overrides.
+	 * Recreating the cgroup also removes overrides introduced by earlier sets. */
+	if (domain_path(CG_ROOT, name, "cpu.runtime_us", runtime_path) != 0 ||
+	    write_u64(runtime_path, 0) != 0 ||
+	    domain_path(CG_ROOT, name, "cpu.period_us", path) != 0 ||
+	    write_u64(path, contract->period_us) != 0 ||
+	    configure_domain_cpus(name, contract->cpus) != 0 ||
+	    configure_domain_reclaim(name, contract->reclaim) != 0 ||
+	    apply_limit(name, "memory.max", contract->memory_max) != 0 ||
+	    apply_limit(name, "pids.max", contract->pids_max) != 0)
+		return -1;
+	for (size_t i = 0; i < contract->runtime.count; i++) {
+		snprintf(text, sizeof(text), "%u %llu", contract->runtime.overrides[i].cpu,
+			 contract->runtime.overrides[i].runtime);
+		if (write_text(runtime_path, text) != 0)
+			return -1;
+	}
+	if (write_u64(runtime_path, contract->runtime.default_runtime) != 0 ||
+	    domain_contract_capture(&spec, &actual) != 0)
+		return -1;
+	equal = actual.period_us == contract->period_us &&
+		actual.runtime.default_runtime == contract->runtime.default_runtime &&
+		actual.runtime.count == contract->runtime.count &&
+		strcmp(actual.cpus, contract->cpus) == 0 && actual.reclaim == contract->reclaim &&
+		actual.memory_max.unlimited == contract->memory_max.unlimited &&
+		(actual.memory_max.unlimited || actual.memory_max.value == contract->memory_max.value) &&
+		actual.pids_max.unlimited == contract->pids_max.unlimited &&
+		(actual.pids_max.unlimited || actual.pids_max.value == contract->pids_max.value);
+	for (size_t i = 0; equal && i < actual.runtime.count; i++)
+		equal = actual.runtime.overrides[i].cpu == contract->runtime.overrides[i].cpu &&
+			actual.runtime.overrides[i].runtime == contract->runtime.overrides[i].runtime;
+	domain_contract_free(&actual);
+	if (!equal) {
+		errno = EIO;
+		return -1;
+	}
+	/* A zero budget is a valid current setting, but cannot provide the CPU
+	 * time needed to execute the replacement entrypoint. Fail instead of
+	 * blocking the supervisor forever waiting for its exec handshake. */
+	if (domain_path(CG_ROOT, name, "cpuset.cpus.effective", path) != 0 ||
+	    read_text(path, effective, sizeof(effective)) != 0 ||
+	    parse_cpu_list(effective, &cpus) != 0)
+		return -1;
+	int runnable = total_runtime(&contract->runtime, &cpus) > 0;
+	free_cpu_list(&cpus);
+	if (!runnable) {
+		errno = EAGAIN;
+		return -1;
+	}
+	return 0;
 }

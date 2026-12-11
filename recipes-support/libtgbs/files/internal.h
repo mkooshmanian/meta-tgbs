@@ -3,7 +3,7 @@
  *
  * cgroupfs under CG_ROOT is the source of truth for current resource and task
  * state. RUN_ROOT holds volatile domain ownership markers, initial domain
- * resource contracts and immutable communication-channel contracts.
+ * resource contracts, reset recovery state and immutable channel contracts.
  * A main.pid marker records information the kernel cannot rebuild:
  * the forked leader PID plus its /proc
  * starttime, used to verify the main process identity across PID reuse.
@@ -20,6 +20,7 @@
 #include "channel-contract.h"
 #include "cpu-runtime.h"
 #include "domain-contract.h"
+#include "domain-control.h"
 
 #ifndef CG_ROOT
 #define CG_ROOT "/sys/fs/cgroup"

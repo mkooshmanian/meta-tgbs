@@ -216,8 +216,72 @@ Resource setters, including `tgbsctl set`, change only the current cgroup
 configuration and never rewrite the initial contract. Observation still reads
 the current configuration from cgroupfs. The contract is volatile: normal
 domain cleanup removes it, including after a failed startup. If cgroup cleanup
-fails, it remains with the other ownership metadata. No reset command or
-`contract.saved` snapshot is introduced yet.
+fails, it remains with the other ownership metadata.
+
+#### Reset and recovery
+
+From the host, restart a domain's original entrypoint with:
+
+```sh
+tgbsctl reset worker
+tgbsctl reset worker --keep
+```
+
+The C API is `tgbs_domain_reset(name, flags)`: pass `0` to restore the initial
+contract, or `TGBS_RESET_KEEP` to use the current contract. Both operations are
+synchronous: success means resource configuration and entrypoint exec succeeded,
+not that the application is ready. A nonzero application exit after exec is an
+ordinary domain exit, rather than a reset startup failure. Resets require the
+original `tgbs_domain_run()` supervisor to remain alive. This works with direct
+library callers, `tgbsctl run`, and detached `tgbs-launcher` workers.
+
+Before stopping processes, the supervisor captures the complete current resource
+contract in `/run/tgbs/NAME/contract.saved`, using the same format and mode `0444`
+as the initial contract. The initial `contract` is never rewritten. Snapshot
+publication or contract-read failures leave a running instance untouched. Once
+the selected contract has been read, the supervisor stops every process,
+including attached shells, removes the old cgroup, and makes a real launch
+attempt. There is no separate admission dry run. Recreating the cgroup removes
+per-CPU overrides introduced by earlier resource changes.
+Before removing the old cgroup, the supervisor explicitly zeros its default
+and per-CPU runtimes. Removing the directory alone does not synchronously
+release the CPU controller's task group; retaining its reservation during the
+new launch could otherwise cause an admission failure.
+
+`--keep` captures configured CPU placement from `cpuset.cpus`, including offline
+CPUs, rather than `cpuset.cpus.effective`. The initial contract retains its
+original `inherit` intention; a normal reset resolves that against the parent's
+current effective CPUs. Both modes reuse the original entrypoint, arguments,
+hostname, and bind specifications. Persistent upper contents are retained.
+Ephemeral upper contents and private `/run`, `/tmp`, and `/var/volatile` mounts
+are recreated. A reset of a paused instance starts the replacement unpaused.
+A kept contract with zero runtime on every effective CPU fails with `EAGAIN`,
+since the replacement needs CPU time to reach exec.
+
+During replacement, `list`, `inspect`, and `tgbs-top` report `resetting`. If
+resource configuration, mount setup, or exec fails, the supervisor cleans up the
+failed instance and reports `reset_failed`, with no running entrypoint. This is
+a retained logical domain, not a frozen process. `tgbsctl inspect NAME` exposes
+the last reset error; the C snapshot provides `reset_errno`. If cleanup itself
+fails, remaining resources are retained for subsequent cleanup attempts.
+
+From `reset_failed`, the caller can retry `reset --keep` with the saved pre-reset
+contract, retry a normal `reset` after changing the system, or `kill` to abandon
+the domain and clean it up. Failed retries never overwrite `contract.saved`.
+After a successful recovery, the next reset captures the then-current contract.
+`set`, `pause`, `resume`, and `attach` cannot run an instance in `reset_failed`.
+
+Named reset and kill requests use a private `control.sock` handled by the
+existing supervisor. `control.lock` serializes lifecycle changes with resource
+setters; operations competing for this lock return `EBUSY`. Generation checks
+reject queued reset requests targeting an instance already replaced by another
+reset. A `state` marker records the supervisor PID/start time, lifecycle state,
+last reset error, and generation; observations verify the supervisor identity
+before using its reset state. With a live supervisor, named `kill` waits for
+cleanup even when no entrypoint exists. Cancellation through the original run's
+`cancel_fd` also terminates a domain waiting in `reset_failed`.
+
+#### Observing and changing resources
 
 `list` separates the default runtime (`DEFAULT_US`) from the runtime of the
 effective CPUs (`RUNTIME_US`). Uniform effective runtimes appear as one value;

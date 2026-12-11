@@ -19,6 +19,8 @@
 #include <stdio.h>
 #include <string.h>
 #include <sys/eventfd.h>
+#include <sys/file.h>
+#include <sys/socket.h>
 #include <sys/mount.h>
 #include <sys/prctl.h>
 #include <sys/stat.h>
@@ -450,6 +452,43 @@ static pid_t clone_container_into_cgroup(int cgroup_fd)
 	return (pid_t)syscall(SYS_clone3, &args, sizeof(args));
 }
 
+/* rmdir removes the cgroup's name before the CPU controller's asynchronous
+ * css_released callback unlinks its task group. Return reservations while the
+ * controls are still accessible, so an immediate replacement cannot be charged
+ * alongside its dying predecessor. The caller has already stopped PID 1. */
+static int release_cgroup_runtime(const char *name)
+{
+	char path[PATH_MAX], text[64];
+	struct runtime_config runtime = { 0 };
+	int failure = 0;
+
+	if (domain_path(CG_ROOT, name, "cpu.runtime_us", path) != 0 ||
+	    read_runtime(path, &runtime) != 0)
+		return -1;
+	for (size_t i = 0; i < runtime.count; i++) {
+		if (runtime.overrides[i].runtime == 0)
+			continue;
+		snprintf(text, sizeof(text), "%u 0", runtime.overrides[i].cpu);
+		if (write_text(path, text) != 0) {
+			failure = errno;
+			break;
+		}
+	}
+	if (!failure && runtime.default_runtime && write_u64(path, 0) != 0)
+		failure = errno;
+	free_runtime(&runtime);
+	if (!failure && read_runtime(path, &runtime) != 0)
+		failure = errno;
+	if (!failure && max_runtime(&runtime) != 0)
+		failure = EIO;
+	free_runtime(&runtime);
+	if (failure) {
+		errno = failure;
+		return -1;
+	}
+	return 0;
+}
+
 /* Remove only resources owned by this invocation. Preserve ownership metadata
  * if the cgroup cannot be removed, so observation can still report the orphan. */
 static int cleanup_cgroup(const char *name)
@@ -458,11 +497,12 @@ static int cleanup_cgroup(const char *name)
 
 	snprintf(path, sizeof(path), "%s/%s", CG_ROOT, name);
 	for (int retry = 0; retry < 100; retry++) {
-		if (rmdir(path) == 0 || errno == ENOENT) {
-			return 0;
-		}
-
-		if (errno != EBUSY) {
+		if (release_cgroup_runtime(name) == 0 || errno == ENOENT) {
+			if (rmdir(path) == 0 || errno == ENOENT)
+				return 0;
+			if (errno != EBUSY)
+				return -1;
+		} else if (errno != EBUSY) {
 			return -1;
 		}
 
@@ -480,7 +520,11 @@ static int cleanup_cgroup(const char *name)
 static int cleanup_metadata(const char *name)
 {
 	char path[PATH_MAX];
-	const char *files[] = { "main.pid", "main.pid.tmp", "contract", "contract.tmp" };
+	const char *files[] = {
+		"main.pid", "main.pid.tmp", "contract", "contract.tmp",
+		"contract.saved", "contract.saved.tmp", "state", "state.tmp",
+		"control.sock", "control.lock"
+	};
 
 	for (size_t i = 0; i < sizeof(files) / sizeof(files[0]); i++) {
 		snprintf(path, sizeof(path), "%s/%s/%s", RUN_ROOT, name, files[i]);
@@ -528,296 +572,449 @@ static int write_meta(const char *name, pid_t pid, unsigned long long starttime)
 	return result;
 }
 
+struct domain_instance {
+	pid_t pid;
+	int pid_fd;
+	int own_cgroup;
+};
+
+static int remove_main_meta(const char *name)
+{
+	char path[PATH_MAX];
+	const char *files[] = { "main.pid", "main.pid.tmp" };
+
+	for (size_t i = 0; i < sizeof(files) / sizeof(files[0]); i++) {
+		if (domain_path(RUN_ROOT, name, files[i], path) != 0 ||
+		    (unlink(path) != 0 && errno != ENOENT))
+			return -1;
+	}
+	return 0;
+}
+
+/* Keep domain metadata and storage ownership independent of an instance.
+ * On cleanup failure own_cgroup remains set so another reset/kill can retry. */
+static int stop_instance(const char *name, struct domain_instance *instance,
+			 tgbs_exit_status_t *status)
+{
+	int failure = 0, child_status;
+	pid_t waited;
+
+	if (instance->pid > 0) {
+		if (cgroup_kill(name) != 0)
+			failure = errno;
+		if (kill(instance->pid, SIGKILL) != 0 && errno != ESRCH && !failure)
+			failure = errno;
+		do {
+			waited = waitpid(instance->pid, &child_status, 0);
+		} while (waited < 0 && errno == EINTR);
+		if (waited < 0 && !failure)
+			failure = errno;
+		if (waited > 0 && status != NULL) {
+			if (WIFEXITED(child_status)) {
+				status->exited = 1;
+				status->exit_code = WEXITSTATUS(child_status);
+			} else if (WIFSIGNALED(child_status)) {
+				status->term_signal = WTERMSIG(child_status);
+			}
+		}
+		instance->pid = -1;
+	}
+	if (instance->pid_fd >= 0)
+		close(instance->pid_fd);
+	instance->pid_fd = -1;
+	if (instance->own_cgroup) {
+		if (cleanup_cgroup(name) == 0)
+			instance->own_cgroup = 0;
+		else if (!failure)
+			failure = errno;
+	}
+	if (remove_main_meta(name) != 0 && !failure)
+		failure = errno;
+	if (failure) {
+		errno = failure;
+		return -1;
+	}
+	return 0;
+}
+
+static int wait_startup(int error_fd, int cancel_fd)
+{
+	struct pollfd fds[] = {
+		{ .fd = error_fd, .events = POLLIN },
+		{ .fd = cancel_fd, .events = POLLIN }
+	};
+	int error, result;
+	ssize_t length;
+
+	for (;;) {
+		do {
+			result = poll(fds, 2, -1);
+		} while (result < 0 && errno == EINTR);
+		if (result < 0)
+			return -1;
+		if (fds[1].revents) {
+			errno = fds[1].revents & POLLNVAL ? EBADF : ECANCELED;
+			return -1;
+		}
+		if (!fds[0].revents)
+			continue;
+		do {
+			length = read(error_fd, &error, sizeof(error));
+		} while (length < 0 && errno == EINTR);
+		if (length == 0)
+			return 0;
+		if (length < 0)
+			return -1;
+		errno = length == sizeof(error) && error > 0 ? error : EPROTO;
+		return -1;
+	}
+}
+
+static int configure_initial(const tgbs_domain_spec_t *spec)
+{
+	char path[PATH_MAX], memory_max[32], pids_max[32];
+	unsigned long long actual;
+	struct runtime_config runtime = { 0 };
+
+	if (limit_text(spec->memory_max, memory_max) != 0 ||
+	    limit_text(spec->pids_max, pids_max) != 0 ||
+	    configure_domain_cpus(spec->name, spec->cpus ? spec->cpus : "inherit") != 0 ||
+	    configure_domain_limit(spec->name, "memory.max", memory_max) != 0 ||
+	    configure_domain_limit(spec->name, "pids.max", pids_max) != 0 ||
+	    domain_path(CG_ROOT, spec->name, "cpu.period_us", path) != 0 ||
+	    write_u64(path, spec->period_us) != 0 || read_u64(path, &actual) != 0)
+		return -1;
+	if (actual != spec->period_us) {
+		errno = EIO;
+		return -1;
+	}
+	if (domain_path(CG_ROOT, spec->name, "cpu.runtime_us", path) != 0 ||
+	    write_u64(path, spec->runtime_us) != 0 || read_runtime(path, &runtime) != 0)
+		return -1;
+	actual = runtime.default_runtime;
+	free_runtime(&runtime);
+	if (actual != spec->runtime_us) {
+		errno = EIO;
+		return -1;
+	}
+	if (spec->reclaim >= 0 && configure_domain_reclaim(spec->name, spec->reclaim) != 0)
+		return -1;
+	return 0;
+}
+
+/* One real launch attempt; no admission dry run. The caller retains the
+ * original launch spec, rootfs layers, storage lock, and runtime directory. */
+static int start_instance(const tgbs_domain_spec_t *spec, struct rootfs_plan *rootfs,
+			  const struct domain_contract *resources,
+			  struct domain_instance *instance, int operation_fd,
+			  int listener, int client)
+{
+	struct channel_mount_plan channels = { 0 };
+	struct bind_mount_plan binds = { 0 };
+	struct domain_contract initial = { 0 };
+	char path[PATH_MAX];
+	int topology_fd = -1, cgroup_fd = -1, startup_fd = -1;
+	int error_pipe[2] = { -1, -1 }, failure = 0;
+	unsigned long long starttime;
+	uint64_t token = 1;
+
+	for (size_t i = 0; i < spec->bind_count; i++)
+		if (bind_mount_plan_add(&binds, &spec->binds[i]) != 0)
+			goto fail;
+	if (bind_mount_plan_prepare(&binds) != 0)
+		goto fail;
+	topology_fd = channel_topology_lock(1);
+	if (topology_fd < 0 || channel_mount_plan_prepare(spec->name, &channels) != 0)
+		goto fail;
+	if (domain_path(CG_ROOT, spec->name, "", path) != 0 || mkdir(path, 0755) != 0)
+		goto fail;
+	instance->own_cgroup = 1;
+	if (resources != NULL) {
+		if (domain_contract_apply(spec->name, resources) != 0)
+			goto fail;
+	} else {
+		if (configure_initial(spec) != 0 || domain_contract_capture(spec, &initial) != 0 ||
+		    domain_contract_write(spec->name, &initial) != 0)
+			goto fail;
+	}
+	cgroup_fd = open(path, O_RDONLY | O_DIRECTORY | O_CLOEXEC);
+	if (cgroup_fd < 0 || pipe2(error_pipe, O_CLOEXEC) != 0)
+		goto fail;
+	startup_fd = eventfd(0, EFD_CLOEXEC);
+	if (startup_fd < 0)
+		goto fail;
+	instance->pid = clone_container_into_cgroup(cgroup_fd);
+	if (instance->pid < 0)
+		goto fail;
+	if (instance->pid == 0) {
+		child_prepare();
+		close(error_pipe[0]);
+		close(cgroup_fd);
+		close(operation_fd);
+		close(listener);
+		if (client >= 0)
+			close(client);
+		ssize_t length;
+		do {
+			length = read(startup_fd, &token, sizeof(token));
+		} while (length < 0 && errno == EINTR);
+		if (length != sizeof(token))
+			child_fail(error_pipe[1], length < 0 ? errno : EIO);
+		close(startup_fd);
+		if (setup_container_mounts(&channels, rootfs, &binds) != 0)
+			child_fail(error_pipe[1], errno);
+		channel_mount_plan_close(&channels);
+		bind_mount_plan_close(&binds);
+		rootfs_plan_close(rootfs);
+		channel_topology_unlock(topology_fd);
+		if (spec->hostname && sethostname(spec->hostname, strlen(spec->hostname)) != 0)
+			child_fail(error_pipe[1], errno);
+		if (drop_cap_sys_admin() != 0)
+			child_fail(error_pipe[1], errno);
+		execvp(spec->argv[0], spec->argv);
+		child_fail(error_pipe[1], errno);
+	}
+	close(error_pipe[1]);
+	error_pipe[1] = -1;
+	instance->pid_fd = (int)syscall(SYS_pidfd_open, instance->pid, 0);
+	if (instance->pid_fd < 0 || read_starttime(instance->pid, &starttime) != 0 ||
+	    write_meta(spec->name, instance->pid, starttime) != 0)
+		goto fail;
+	if (write(startup_fd, &token, sizeof(token)) != sizeof(token))
+		goto fail;
+	if (wait_startup(error_pipe[0], spec->cancel_fd) != 0)
+		goto fail;
+	goto out;
+
+fail:
+	failure = errno ? errno : EIO;
+out:
+	if (error_pipe[0] >= 0)
+		close(error_pipe[0]);
+	if (error_pipe[1] >= 0)
+		close(error_pipe[1]);
+	if (startup_fd >= 0)
+		close(startup_fd);
+	if (cgroup_fd >= 0)
+		close(cgroup_fd);
+	channel_mount_plan_close(&channels);
+	bind_mount_plan_close(&binds);
+	channel_topology_unlock(topology_fd);
+	domain_contract_free(&initial);
+	if (failure) {
+		errno = failure;
+		return -1;
+	}
+	return 0;
+}
+
 int tgbs_domain_run(const tgbs_domain_spec_t *spec, tgbs_exit_status_t *status)
 {
 	struct rootfs_plan rootfs = { -1, -1, -1, -1, -1 };
-	struct channel_mount_plan channel_mounts = { 0 };
-	struct bind_mount_plan binds = { 0 };
-	struct domain_contract contract = { 0 };
-	char path[PATH_MAX], memory_max[32], pids_max[32];
-	int topology_fd = -1, cgroup_fd = -1, startup_fd = -1;
-	int error_pipe[2] = { -1, -1 };
-	int own_cgroup = 0, own_metadata = 0, failure = 0;
-	pid_t pid = -1;
-	unsigned long long starttime;
-	uint64_t startup_token = 1;
+	struct domain_instance instance = { .pid = -1, .pid_fd = -1 };
+	char path[PATH_MAX], limit[32];
+	int own_metadata = 0, operation_fd = -1, listener = -1;
+	int client = -1, kill_client = -1, locked = 0, failure = 0, reset_failed = 0;
+	uint64_t generation = 1;
 
 	if (status == NULL) {
 		errno = EINVAL;
 		return -1;
 	}
-
 	memset(status, 0, sizeof(*status));
 	if (spec == NULL || !valid_domain_name(spec->name) || spec->argv == NULL ||
-		spec->argv[0] == NULL || !spec->argv[0][0] || spec->runtime_us == 0 ||
-		spec->period_us == 0 || spec->runtime_us > spec->period_us || spec->reclaim < -1 ||
-		spec->reclaim > 1 || (spec->ephemeral != 0 && spec->ephemeral != 1) ||
-		(spec->bind_count && spec->binds == NULL) || spec->cancel_fd < -1 ||
-		(spec->hostname && (!spec->hostname[0] || strlen(spec->hostname) > 64))) {
+	    spec->argv[0] == NULL || !spec->argv[0][0] || spec->runtime_us == 0 ||
+	    spec->period_us == 0 || spec->runtime_us > spec->period_us || spec->reclaim < -1 ||
+	    spec->reclaim > 1 || (spec->ephemeral != 0 && spec->ephemeral != 1) ||
+	    (spec->bind_count && spec->binds == NULL) || spec->cancel_fd < -1 ||
+	    (spec->hostname && (!spec->hostname[0] || strlen(spec->hostname) > 64))) {
 		errno = EINVAL;
 		return -1;
 	}
-
-	if (limit_text(spec->memory_max, memory_max) != 0 ||
-		limit_text(spec->pids_max, pids_max) != 0) {
+	if (limit_text(spec->memory_max, limit) != 0 || limit_text(spec->pids_max, limit) != 0)
 		return -1;
-	}
-
-	if (spec->cancel_fd >= 0 && fcntl(spec->cancel_fd, F_GETFD) < 0) {
+	if (spec->cancel_fd >= 0 && fcntl(spec->cancel_fd, F_GETFD) < 0)
 		return -1;
-	}
-
 	if (spec->cpus && strcmp(spec->cpus, "inherit") != 0) {
 		struct cpu_list cpus = { 0 };
-
-		if (parse_cpu_list(spec->cpus, &cpus) != 0) {
+		if (parse_cpu_list(spec->cpus, &cpus) != 0)
 			return -1;
-		}
-
 		free_cpu_list(&cpus);
 	}
-
-	/* Prepare bind mounts and rootfs layers before creating the domain. */
-	for (size_t i = 0; i < spec->bind_count; i++) {
-		if (bind_mount_plan_add(&binds, &spec->binds[i]) != 0) {
-			goto fail;
-		}
-	}
-
-	if (verify_cgroup_env() != 0) {
+	if (verify_cgroup_env() != 0 || rootfs_plan_prepare(spec->name, spec->ephemeral, &rootfs) != 0)
 		goto fail;
-	}
-
-	if (bind_mount_plan_prepare(&binds) != 0) {
+	if (domain_path(RUN_ROOT, spec->name, "", path) != 0 || mkdir(path, 0755) != 0)
 		goto fail;
-	}
-
-	if (rootfs_plan_prepare(spec->name, spec->ephemeral, &rootfs) != 0) {
-		goto fail;
-	}
-
-	/* Serialize startup with topology changes until the child consumes
-	 * the detached channel mounts. */
-	topology_fd = channel_topology_lock(1);
-	if (topology_fd < 0) {
-		goto fail;
-	}
-
-	if (channel_mount_plan_prepare(spec->name, &channel_mounts) != 0) {
-		goto fail;
-	}
-
-	/* Track ownership so a failed launch removes only its own resources. */
-	snprintf(path, sizeof(path), "%s/%s", CG_ROOT, spec->name);
-	if (mkdir(path, 0755) != 0) {
-		goto fail;
-	}
-
-	own_cgroup = 1;
-	snprintf(path, sizeof(path), "%s/%s", RUN_ROOT, spec->name);
-	if (mkdir(path, 0755) != 0) {
-		goto fail;
-	}
-
 	own_metadata = 1;
-
-	/* Configure and verify resource controls before creating any tasks. */
-	if (configure_domain_cpus(spec->name, spec->cpus ? spec->cpus : "inherit") != 0) {
+	if (domain_path(RUN_ROOT, spec->name, "control.lock", path) != 0)
+		goto fail;
+	operation_fd = open(path, O_RDWR | O_CREAT | O_EXCL | O_CLOEXEC | O_NOFOLLOW, 0600);
+	if (operation_fd < 0 || flock(operation_fd, LOCK_EX) != 0)
+		goto fail;
+	locked = 1;
+	listener = domain_control_listen(spec->name);
+	if (listener < 0 || domain_run_state_write(spec->name, TGBS_DOMAIN_INITIALIZING, 0,
+						 generation) != 0)
+		goto fail;
+	if (start_instance(spec, &rootfs, NULL, &instance, operation_fd, listener, -1) != 0) {
+		if (errno == ECANCELED) {
+			status->cancelled = 1;
+			goto out;
+		}
 		goto fail;
 	}
-
-	if (configure_domain_limit(spec->name, "memory.max", memory_max) != 0) {
+	if (domain_run_state_write(spec->name, TGBS_DOMAIN_RUNNING, 0, generation) != 0)
 		goto fail;
-	}
+	flock(operation_fd, LOCK_UN);
+	locked = 0;
 
-	if (configure_domain_limit(spec->name, "pids.max", pids_max) != 0) {
-		goto fail;
-	}
-
-	snprintf(path, sizeof(path), "%s/%s/cpu.period_us", CG_ROOT, spec->name);
-	if (write_u64(path, spec->period_us) != 0) {
-		goto fail;
-	}
-
-	unsigned long long actual;
-	if (read_u64(path, &actual) != 0) {
-		goto fail;
-	}
-
-	if (actual != spec->period_us) {
-		errno = EIO;
-		goto fail;
-	}
-
-	snprintf(path, sizeof(path), "%s/%s/cpu.runtime_us", CG_ROOT, spec->name);
-	if (write_u64(path, spec->runtime_us) != 0) {
-		goto fail;
-	}
-
-	struct runtime_config config = { 0 };
-
-	if (read_runtime(path, &config) != 0) {
-		goto fail;
-	}
-
-	actual = config.default_runtime;
-	free_runtime(&config);
-	if (actual != spec->runtime_us) {
-		errno = EIO;
-		goto fail;
-	}
-
-	if (spec->reclaim >= 0 && configure_domain_reclaim(spec->name, spec->reclaim) != 0) {
-		goto fail;
-	}
-
-	/* Publish the initial contract before main.pid enables named controls and
-	 * before any container process starts. Later set operations leave it alone. */
-	if (domain_contract_capture(spec, &contract) != 0 ||
-	    domain_contract_write(spec->name, &contract) != 0) {
-		goto fail;
-	}
-	domain_contract_free(&contract);
-
-	snprintf(path, sizeof(path), "%s/%s", CG_ROOT, spec->name);
-	cgroup_fd = open(path, O_RDONLY | O_DIRECTORY | O_CLOEXEC);
-	if (cgroup_fd < 0) {
-		goto fail;
-	}
-
-	if (pipe2(error_pipe, O_CLOEXEC) != 0) {
-		goto fail;
-	}
-
-	startup_fd = eventfd(0, EFD_CLOEXEC);
-	if (startup_fd < 0) {
-		goto fail;
-	}
-
-	/* Create PID 1 directly in its configured cgroup and private
-	 * namespaces. The supervising caller remains in the host namespaces. */
-	pid = clone_container_into_cgroup(cgroup_fd);
-	if (pid < 0) {
-		goto fail;
-	}
-
-	if (pid == 0) {
-		child_prepare();
-		close(error_pipe[0]);
-		close(cgroup_fd);
-		ssize_t n;
-
+	for (;;) {
+		struct pollfd fds[] = {
+			{ .fd = instance.pid_fd, .events = POLLIN },
+			{ .fd = spec->cancel_fd, .events = POLLIN },
+			{ .fd = client < 0 ? listener : -1, .events = POLLIN },
+			{ .fd = client, .events = POLLIN }
+		};
+		int result;
 		do {
-			n = read(startup_fd, &startup_token, sizeof(startup_token));
-		} while (n < 0 && errno == EINTR);
-		if (n != sizeof(startup_token)) {
-			child_fail(error_pipe[1], n < 0 ? errno : EIO);
+			result = poll(fds, 4, -1);
+		} while (result < 0 && errno == EINTR);
+		if (result < 0)
+			goto fail;
+		if (fds[1].revents) {
+			if (fds[1].revents & POLLNVAL) {
+				errno = EBADF;
+				goto fail;
+			}
+			status->cancelled = 1;
+			break;
 		}
-
-		close(startup_fd);
-		if (setup_container_mounts(&channel_mounts, &rootfs, &binds) != 0) {
-			child_fail(error_pipe[1], errno);
+		if (fds[2].revents & POLLIN) {
+			client = domain_control_accept(listener);
+			if (client < 0 && errno != EAGAIN && errno != EWOULDBLOCK && errno != EPERM)
+				goto fail;
+			continue;
 		}
-
-		channel_mount_plan_close(&channel_mounts);
-		bind_mount_plan_close(&binds);
-		rootfs_plan_close(&rootfs);
-		channel_topology_unlock(topology_fd);
-		if (spec->hostname && sethostname(spec->hostname, strlen(spec->hostname)) != 0) {
-			child_fail(error_pipe[1], errno);
+		if (fds[3].revents) {
+			struct domain_request request;
+			ssize_t length;
+			do {
+				length = recv(client, &request, sizeof(request), MSG_TRUNC);
+			} while (length < 0 && errno == EINTR);
+			if (length < 0 && (errno == EAGAIN || errno == EWOULDBLOCK))
+				continue;
+			int error = 0;
+			if (length != sizeof(request) || request.version != 1 || request.reserved != 0 ||
+			    (request.operation != DOMAIN_RESET && request.operation != DOMAIN_KILL) ||
+			    (request.flags & ~TGBS_RESET_KEEP) ||
+			    (request.operation == DOMAIN_KILL && request.flags)) {
+				domain_control_reply(client, EINVAL);
+				client = -1;
+				continue;
+			}
+			if (request.generation != generation)
+				error = EBUSY;
+			else if (flock(operation_fd, LOCK_EX | LOCK_NB) != 0)
+				error = errno == EWOULDBLOCK ? EBUSY : errno;
+			if (error) {
+				domain_control_reply(client, error);
+				client = -1;
+				continue;
+			}
+			locked = 1;
+			if (request.operation == DOMAIN_KILL) {
+				kill_client = client;
+				client = -1;
+				break;
+			}
+			struct domain_contract current = { 0 }, target = { 0 };
+			if (!reset_failed) {
+				/* Capture configured CPUs, not cpuset.cpus.effective: --keep
+				 * preserves the currently installed CPU selection. */
+				tgbs_domain_spec_t capture = { .name = spec->name, .cpus = "" };
+				if (domain_contract_capture(&capture, &current) != 0 ||
+				    domain_contract_save(spec->name, &current) != 0)
+					error = errno;
+			}
+			if (!error) {
+				result = request.flags & TGBS_RESET_KEEP ?
+					domain_contract_read_saved(spec->name, &target) :
+					domain_contract_read(spec->name, &target);
+				if (result != 0)
+					error = errno;
+			}
+			if (!error && generation == UINT64_MAX)
+				error = EOVERFLOW;
+			if (!error && domain_run_state_write(spec->name, TGBS_DOMAIN_RESETTING,
+							    0, generation + 1) != 0)
+				error = errno;
+			if (!error) {
+				generation++;
+				if (stop_instance(spec->name, &instance, NULL) != 0 ||
+				    start_instance(spec, &rootfs, &target, &instance,
+						   operation_fd, listener, client) != 0 ||
+				    domain_run_state_write(spec->name, TGBS_DOMAIN_RUNNING,
+							   0, generation) != 0) {
+					error = errno;
+					stop_instance(spec->name, &instance, NULL);
+					reset_failed = 1;
+				} else {
+					reset_failed = 0;
+				}
+			}
+			if (error && reset_failed &&
+			    domain_run_state_write(spec->name, TGBS_DOMAIN_RESET_FAILED,
+						   error, generation) != 0)
+				error = errno;
+			domain_contract_free(&current);
+			domain_contract_free(&target);
+			/* Release before acknowledging: an immediate retry with KEEP
+			 * must not race the previous attempt's operation lock. */
+			flock(operation_fd, LOCK_UN);
+			locked = 0;
+			domain_control_reply(client, error);
+			client = -1;
+			continue;
 		}
-
-		if (drop_cap_sys_admin() != 0) {
-			child_fail(error_pipe[1], errno);
+		if (fds[0].revents) {
+			/* A normal entrypoint exit still ends the domain; only a reset
+			 * startup failure leaves an idle supervisor for recovery. */
+			break;
 		}
-
-		execvp(spec->argv[0], spec->argv);
-		child_fail(error_pipe[1], errno);
 	}
-
-	close(error_pipe[1]);
-	error_pipe[1] = -1;
-	close(cgroup_fd);
-	cgroup_fd = -1;
-
-	/* The child is gated: even a very short command has a published identity. */
-	if (read_starttime(pid, &starttime) != 0 || write_meta(spec->name, pid, starttime) != 0) {
-		goto fail;
-	}
-
-	if (write(startup_fd, &startup_token, sizeof(startup_token)) != sizeof(startup_token)) {
-		goto fail;
-	}
-
-	close(startup_fd);
-	startup_fd = -1;
-	bind_mount_plan_close(&binds);
-
-	/* Retain the exclusive storage lock through domain cleanup. */
-	rootfs_plan_close_layers(&rootfs);
-	channel_mount_plan_close(&channel_mounts);
-	channel_topology_unlock(topology_fd);
-	topology_fd = -1;
-
-	/* Wait for exit or cancellation, then tear down the whole domain. */
-	if (wait_child(pid, spec->cancel_fd, spec->name, error_pipe[0], SIGKILL, status) != 0) {
-		failure = errno;
-	}
-
-	error_pipe[0] = -1;
-	pid = -1;
 	goto out;
 
 fail:
 	failure = errno ? errno : EIO;
-	if (pid > 0) {
-		cgroup_kill(spec->name);
-		kill(pid, SIGKILL);
-		while (waitpid(pid, NULL, 0) < 0 && errno == EINTR) {
-		}
-	}
-
 out:
-
-	/* Preserve metadata when cgroup cleanup fails so observation can
-	 * still identify resources left behind. */
-	if (error_pipe[0] >= 0) {
-		close(error_pipe[0]);
+	if (listener >= 0)
+		close(listener);
+	if (operation_fd >= 0 && !locked) {
+		int result;
+		do {
+			result = flock(operation_fd, LOCK_EX);
+		} while (result < 0 && errno == EINTR);
+		if (result < 0 && !failure)
+			failure = errno;
 	}
-
-	if (error_pipe[1] >= 0) {
-		close(error_pipe[1]);
+	if (own_metadata) {
+		if (stop_instance(spec->name, &instance, status) != 0)
+			status->cleanup_errno = errno;
+		if (!status->cleanup_errno && cleanup_metadata(spec->name) != 0)
+			status->cleanup_errno = errno;
 	}
-
-	if (startup_fd >= 0) {
-		close(startup_fd);
-	}
-
-	if (cgroup_fd >= 0) {
-		close(cgroup_fd);
-	}
-
-	if (own_cgroup && cleanup_cgroup(spec->name) != 0) {
-		status->cleanup_errno = errno;
-	}
-
-	if (!status->cleanup_errno && own_metadata && cleanup_metadata(spec->name) != 0) {
-		status->cleanup_errno = errno;
-	}
-
-	channel_mount_plan_close(&channel_mounts);
-	channel_topology_unlock(topology_fd);
-	bind_mount_plan_close(&binds);
+	if (operation_fd >= 0)
+		close(operation_fd);
 	rootfs_plan_close(&rootfs);
-	domain_contract_free(&contract);
-	if (!failure) {
+	if (!status->exited && !status->term_signal)
+		status->exited = 1;
+	if (!failure)
 		failure = status->cleanup_errno;
-	}
-
+	domain_control_reply(kill_client, failure);
+	domain_control_reply(client, failure ? failure : ESHUTDOWN);
 	if (failure) {
 		errno = failure;
 		return -1;
 	}
-
 	return 0;
 }

@@ -3,8 +3,9 @@
  *
  * Resource control for active TGBS domains, extracted from tgbsctl.
  *
- * Operations act directly on cgroupfs after checking runtime ownership and
- * readiness. The blocking run call remains responsible for domain cleanup.
+ * Resource operations hold the per-domain operation lock, then act directly
+ * on cgroupfs after checking ownership and readiness. Reset and named kill
+ * are requests to the blocking run supervisor, which owns lifecycle cleanup.
  */
 
 #define _GNU_SOURCE
@@ -81,7 +82,7 @@ static int require_domain(const char *name)
 	return 0;
 }
 
-int tgbs_domain_kill(const char *name)
+static int kill_domain(const char *name)
 {
 	if (require_domain(name) != 0) {
 		return -1;
@@ -169,17 +170,7 @@ static int freeze_domain(const char *name, int freeze)
 	return -1;
 }
 
-int tgbs_domain_pause(const char *name)
-{
-	return freeze_domain(name, 1);
-}
-
-int tgbs_domain_resume(const char *name)
-{
-	return freeze_domain(name, 0);
-}
-
-int tgbs_domain_set_runtime(const char *name, uint64_t value)
+static int set_runtime(const char *name, uint64_t value)
 {
 	char path[PATH_MAX];
 	unsigned long long period;
@@ -239,7 +230,7 @@ static int restore_cpu_runtime(
 	return write_text(path, text);
 }
 
-int tgbs_domain_set_cpu_runtimes(const char *name, const uint64_t *values, size_t count)
+static int set_cpu_runtimes(const char *name, const uint64_t *values, size_t count)
 {
 	char path[PATH_MAX];
 	struct cpu_list possible = { 0 };
@@ -340,7 +331,7 @@ out:
 	return 0;
 }
 
-int tgbs_domain_set_period(const char *name, uint64_t value)
+static int set_period(const char *name, uint64_t value)
 {
 	char path[PATH_MAX];
 	struct runtime_config config = { 0 };
@@ -380,7 +371,7 @@ int tgbs_domain_set_period(const char *name, uint64_t value)
 	return 0;
 }
 
-int tgbs_domain_set_cpus(const char *name, const char *cpus)
+static int set_cpus(const char *name, const char *cpus)
 {
 	struct cpu_list list = { 0 };
 
@@ -404,7 +395,7 @@ int tgbs_domain_set_cpus(const char *name, const char *cpus)
 	return configure_domain_cpus(name, cpus);
 }
 
-int tgbs_domain_set_reclaim(const char *name, int reclaim)
+static int set_reclaim(const char *name, int reclaim)
 {
 	if (reclaim != 0 && reclaim != 1) {
 		errno = EINVAL;
@@ -429,12 +420,108 @@ static int set_limit(const char *name, const char *file, tgbs_limit_t limit)
 	return configure_domain_limit(name, file, text);
 }
 
+/* Preserve errno across unlocking; setters hold the operation lock through
+ * both kernel writes and their readback/rollback. */
+static int control_finish(int lock, int result)
+{
+	int saved = errno;
+	close(lock);
+	errno = saved;
+	return result;
+}
+
+int tgbs_domain_reset(const char *name, unsigned int flags)
+{
+	if (flags & ~TGBS_RESET_KEEP) {
+		errno = EINVAL;
+		return -1;
+	}
+	return domain_control_request(name, DOMAIN_RESET, flags);
+}
+
+int tgbs_domain_kill(const char *name)
+{
+	if (domain_control_request(name, DOMAIN_KILL, 0) == 0)
+		return 0;
+	if (errno != ENOENT && errno != ECONNREFUSED && errno != ESTALE)
+		return -1;
+	/* An orphan may have lost its supervisor. Retain the ability to kill its
+	 * processes; only a live supervisor can perform full lifecycle cleanup. */
+	int lock = domain_operation_lock(name);
+	if (lock < 0 && errno != ENOENT)
+		return -1;
+	int result = kill_domain(name);
+	return lock >= 0 ? control_finish(lock, result) : result;
+}
+
+int tgbs_domain_pause(const char *name)
+{
+	int lock = domain_operation_lock(name);
+	if (lock < 0)
+		return -1;
+	return control_finish(lock, freeze_domain(name, 1));
+}
+
+int tgbs_domain_resume(const char *name)
+{
+	int lock = domain_operation_lock(name);
+	if (lock < 0)
+		return -1;
+	return control_finish(lock, freeze_domain(name, 0));
+}
+
+int tgbs_domain_set_runtime(const char *name, uint64_t value)
+{
+	int lock = domain_operation_lock(name);
+	if (lock < 0)
+		return -1;
+	return control_finish(lock, set_runtime(name, value));
+}
+
+int tgbs_domain_set_cpu_runtimes(const char *name, const uint64_t *values, size_t count)
+{
+	int lock = domain_operation_lock(name);
+	if (lock < 0)
+		return -1;
+	return control_finish(lock, set_cpu_runtimes(name, values, count));
+}
+
+int tgbs_domain_set_period(const char *name, uint64_t value)
+{
+	int lock = domain_operation_lock(name);
+	if (lock < 0)
+		return -1;
+	return control_finish(lock, set_period(name, value));
+}
+
+int tgbs_domain_set_cpus(const char *name, const char *cpus)
+{
+	int lock = domain_operation_lock(name);
+	if (lock < 0)
+		return -1;
+	return control_finish(lock, set_cpus(name, cpus));
+}
+
+int tgbs_domain_set_reclaim(const char *name, int reclaim)
+{
+	int lock = domain_operation_lock(name);
+	if (lock < 0)
+		return -1;
+	return control_finish(lock, set_reclaim(name, reclaim));
+}
+
 int tgbs_domain_set_memory_max(const char *name, tgbs_limit_t limit)
 {
-	return set_limit(name, "memory.max", limit);
+	int lock = domain_operation_lock(name);
+	if (lock < 0)
+		return -1;
+	return control_finish(lock, set_limit(name, "memory.max", limit));
 }
 
 int tgbs_domain_set_pids_max(const char *name, tgbs_limit_t limit)
 {
-	return set_limit(name, "pids.max", limit);
+	int lock = domain_operation_lock(name);
+	if (lock < 0)
+		return -1;
+	return control_finish(lock, set_limit(name, "pids.max", limit));
 }

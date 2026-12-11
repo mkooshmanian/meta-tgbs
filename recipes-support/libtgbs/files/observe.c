@@ -248,6 +248,10 @@ const char *tgbs_domain_state_name(tgbs_domain_state_t state)
 		return "exited";
 	case TGBS_DOMAIN_STALE:
 		return "stale";
+	case TGBS_DOMAIN_RESETTING:
+		return "resetting";
+	case TGBS_DOMAIN_RESET_FAILED:
+		return "reset_failed";
 	}
 
 	return "unknown";
@@ -359,6 +363,18 @@ static int inspect_domain(
 		info->state = TGBS_DOMAIN_UNKNOWN;
 	} else if (!exists) {
 		info->state = TGBS_DOMAIN_STALE;
+	}
+
+	/* A recoverable domain can outlive every instance and even its cgroup.
+	 * Trust lifecycle state only while its recorded supervisor identity lives. */
+	tgbs_domain_state_t run_state;
+	int reset_error;
+	uint64_t generation;
+	if (domain_run_state_read_at(run_root, name, &run_state, &reset_error, &generation) == 0 &&
+	    (run_state == TGBS_DOMAIN_RESETTING || run_state == TGBS_DOMAIN_RESET_FAILED)) {
+		info->state = run_state;
+		if (run_state == TGBS_DOMAIN_RESET_FAILED)
+			info->reset_errno = reset_error;
 	}
 
 	if (info->processes == NULL) {

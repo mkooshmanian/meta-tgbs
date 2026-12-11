@@ -651,7 +651,7 @@ static void render(const struct snapshot *current, const struct snapshot *previo
 
 	printf("\n%sTGBS DOMAINS%s  %sUSE: 100%% = one CPU; budget: effective CPUs only%s\n",
 		color(C_BOLD), color(C_RESET), color(C_DIM), color(C_RESET));
-	printf(" %-18s %-8s %7s %12s  %-*s %8s %8s\n",
+	printf(" %-18s %-12s %7s %12s  %-*s %8s %8s\n",
 		"DOMAIN", "STATE", "USE", "TOTAL_BUDGET",
 		(int)bar_width + 2, "USE/BUDGET", "CPUS", "NB TASKS");
 	printed_rows += 3;
@@ -663,11 +663,13 @@ static void render(const struct snapshot *current, const struct snapshot *previo
 	for (unsigned int i = 0; i < current->domain_count; i++) {
 		const struct domain_sample *domain = &current->domains[i];
 		const char *state_color = strcmp(domain->state, "running") == 0 ? C_GREEN :
-			strcmp(domain->state, "paused") == 0 ? C_YELLOW : C_DIM;
+			strcmp(domain->state, "reset_failed") == 0 ? C_RED :
+			(strcmp(domain->state, "paused") == 0 ||
+			 strcmp(domain->state, "resetting") == 0) ? C_YELLOW : C_DIM;
 		double total_budget = domain->budget_percent;
 		double budget_use = total_budget > 0.0 ?
 			100.0 * domain->cpu_percent / total_budget : 0.0;
-		printf(" %-18.18s %s%-8s%s %6.1f%% ", domain->name,
+		printf(" %-18.18s %s%-12s%s %6.1f%% ", domain->name,
 			color(state_color), domain->state, color(C_RESET),
 			domain->cpu_percent);
 		if (domain->budget_valid) {

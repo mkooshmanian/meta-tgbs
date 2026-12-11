@@ -65,6 +65,8 @@ typedef struct {
  * Before starting the child, saves the initial resource contract read-only in
  * /run/tgbs/NAME/contract. Resource setters never update that initial contract;
  * normal domain cleanup removes it along with the runtime markers.
+ * Resets replace the child without returning from run. A failed reset keeps
+ * the supervisor alive for retry or kill; status describes the final instance.
  * Cancellation kills the entire cgroup and reaps the child before return.
  * The descriptor is borrowed and never read or closed by the library.
  * EINTR alone does not cancel. The API cannot clean up after caller SIGKILL.
@@ -83,7 +85,20 @@ typedef struct {
 int tgbs_domain_exec(const char *name, const tgbs_exec_spec_t *spec,
                      tgbs_exit_status_t *status);
 
+/* With a live supervisor, waits for domain cleanup, even in RESET_FAILED.
+ * Without one, can still kill an orphan's processes but cannot supervise cleanup. */
 int tgbs_domain_kill(const char *name);
+enum {
+    TGBS_RESET_KEEP = 1U << 0
+};
+/* Host operation. Restart with the initial resource contract, or the current
+ * contract with TGBS_RESET_KEEP. Blocks until exec succeeds or startup fails.
+ * On restart failure, run remains alive in RESET_FAILED for retry or kill;
+ * KEEP then uses the last complete contract saved before stopping processes.
+ * Entry arguments and binds come from the original run; persistent storage
+ * is retained, ephemeral storage and private volatile mounts are recreated.
+ * Resource operations concurrent with reset return EBUSY. */
+int tgbs_domain_reset(const char *name, unsigned int flags);
 /* Terminate the caller's PID namespace, including PID 1 and attached
  * executions, using namespace-local reboot(POWER_OFF). Requires CAP_SYS_BOOT
  * in the namespace's owning user namespace (root by default). Never returns
@@ -111,7 +126,9 @@ typedef enum {
     TGBS_DOMAIN_PAUSED,
     TGBS_DOMAIN_ORPHAN,
     TGBS_DOMAIN_EXITED,
-    TGBS_DOMAIN_STALE
+    TGBS_DOMAIN_STALE,
+    TGBS_DOMAIN_RESETTING,
+    TGBS_DOMAIN_RESET_FAILED
 } tgbs_domain_state_t;
 
 typedef struct {
@@ -156,6 +173,7 @@ typedef struct {
     pid_t *threads;
     size_t thread_count;
     char *command;
+    int reset_errno;            /* Last reset error in RESET_FAILED, else 0. */
 } tgbs_domain_info_t;
 
 /* Snapshots may race with exit/control. Missing optional measurements are

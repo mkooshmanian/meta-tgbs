@@ -21,10 +21,14 @@ struct domain_contract {
  * configured domain, before main.pid makes it available to named controls. */
 int domain_contract_capture(const tgbs_domain_spec_t *spec, struct domain_contract *contract);
 int domain_contract_read(const char *name, struct domain_contract *contract);
+int domain_contract_read_saved(const char *name, struct domain_contract *contract);
 void domain_contract_free(struct domain_contract *contract);
 
 /* Publish contract atomically with mode 0444; never replace an existing file.
  * The caller owns the domain directory and cleans up contract.tmp on failure. */
 int domain_contract_write(const char *name, const struct domain_contract *contract);
+int domain_contract_save(const char *name, const struct domain_contract *contract);
+/* Apply and verify a complete contract to a newly created, empty cgroup. */
+int domain_contract_apply(const char *name, const struct domain_contract *contract);
 
 #endif
