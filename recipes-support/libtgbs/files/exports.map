@@ -2,5 +2,7 @@
     global:
         tgbs_domain_*;
         tgbs_channel_*;
+        tgbs_is_domain;
+        tgbs_is_privileged_domain;
     local: *;
 };

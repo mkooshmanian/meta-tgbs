@@ -31,6 +31,8 @@
 #endif
 
 #define DOMAIN_ROOT RUN_ROOT "/domains"
+#define DOMAIN_SELF_PATH RUN_ROOT "/self"
+#define DOMAIN_PRIVILEGED_MARKER "privileged"
 
 /* Image integration supplies the immutable base and the configured store. */
 #include "rootfs-config.h"

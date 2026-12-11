@@ -40,6 +40,7 @@ typedef struct {
     tgbs_limit_t memory_max;
     tgbs_limit_t pids_max;
     int ephemeral;
+    int privileged;             /* 1 delegates domain observation and control. */
     const tgbs_bind_t *binds;
     size_t bind_count;
     int cancel_fd;              /* -1 disables; readable/HUP requests kill. */
@@ -57,8 +58,8 @@ typedef struct {
     int cleanup_errno;          /* Kept separately from a primary failure. */
 } tgbs_exit_status_t;
 
-/* Input pointers are borrowed until return. The caller supervises the domain
- * throughout this blocking call, retaining its storage lock until cleanup.
+/* Input pointers are borrowed until return. The caller acts as the domain
+ * runner throughout this blocking call and holds the storage lock until cleanup.
  * A child command's nonzero exit is a successful runtime operation. Setup or
  * exec failure returns -1, distinct from the command exiting with code 127.
  * On error status is still initialized; cleanup_errno reports failed cleanup.
@@ -66,12 +67,17 @@ typedef struct {
  * /run/tgbs/domains/NAME/contract. Resource setters never update that initial contract;
  * normal domain cleanup removes it along with the runtime markers.
  * Resets replace the child without returning from run. A failed reset keeps
- * the supervisor alive for retry or kill; status describes the final instance.
+ * the runner alive for retry or kill; status describes the final instance.
  * Cancellation kills the entire cgroup and reaps the child before return.
  * The descriptor is borrowed and never read or closed by the library.
  * EINTR alone does not cancel. The API cannot clean up after caller SIGKILL.
  */
 int tgbs_domain_run(const tgbs_domain_spec_t *spec, tgbs_exit_status_t *status);
+
+/* Describe the calling process's TGBS context. The runner independently
+ * authenticates requests made over its control socket. */
+int tgbs_is_domain(void);
+int tgbs_is_privileged_domain(void);
 
 typedef struct {
     char *const *argv;
@@ -85,13 +91,13 @@ typedef struct {
 int tgbs_domain_exec(const char *name, const tgbs_exec_spec_t *spec,
                      tgbs_exit_status_t *status);
 
-/* With a live supervisor, waits for domain cleanup, even in RESET_FAILED.
- * Without one, can still kill an orphan's processes but cannot supervise cleanup. */
+/* With a live runner, waits for domain cleanup, even in RESET_FAILED.
+ * For an orphaned domain, only terminates its processes. */
 int tgbs_domain_kill(const char *name);
 enum {
     TGBS_RESET_KEEP = 1U << 0
 };
-/* Host operation. Restart with the initial resource contract, or the current
+/* Restart with the initial resource contract, or the current
  * contract with TGBS_RESET_KEEP. Blocks until exec succeeds or startup fails.
  * On restart failure, run remains alive in RESET_FAILED for retry or kill;
  * KEEP then uses the last complete contract saved before stopping processes.
@@ -104,7 +110,7 @@ int tgbs_domain_reset(const char *name, unsigned int flags);
  * executions, using namespace-local reboot(POWER_OFF). Requires CAP_SYS_BOOT
  * in the namespace's owning user namespace (root by default). Never returns
  * on success; returns -1 with errno on failure. Refuses the initial PID
- * namespace with EPERM. The run supervisor performs normal domain cleanup;
+ * namespace with EPERM. The domain runner performs normal domain cleanup;
  * its wait status reports SIGINT, as specified for namespace POWER_OFF. */
 int tgbs_domain_kill_self(void);
 int tgbs_domain_pause(const char *name);
@@ -175,6 +181,7 @@ typedef struct {
     size_t thread_count;
     char *command;
     int reset_errno;            /* Last reset error in RESET_FAILED, else 0. */
+    int privileged;             /* 1 if the host launched the domain as privileged. */
 } tgbs_domain_info_t;
 
 /* Snapshots may race with exit/control. Missing optional measurements are

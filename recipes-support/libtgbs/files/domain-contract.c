@@ -432,7 +432,7 @@ int domain_contract_apply(const char *name, const struct domain_contract *contra
 	}
 	/* A zero budget is a valid current setting, but cannot provide the CPU
 	 * time needed to execute the replacement entrypoint. Fail instead of
-	 * blocking the supervisor forever waiting for its exec handshake. */
+	 * blocking the runner forever waiting for its exec handshake. */
 	if (domain_path(CG_ROOT, name, "cpuset.cpus.effective", path) != 0 ||
 	    read_text(path, effective, sizeof(effective)) != 0 ||
 	    parse_cpu_list(effective, &cpus) != 0)

@@ -99,7 +99,8 @@ static volatile sig_atomic_t stop_requested;
 static struct termios saved_termios;
 static bool termios_saved;
 static bool use_color = true;
-static const char *cgroup_root = "/sys/fs/cgroup";
+static const char *cgroup_root;
+static bool delegated;
 static const char *run_root;
 
 static void restore_terminal(void)
@@ -394,8 +395,12 @@ static void take_snapshot(struct snapshot *snapshot)
         unsigned int required = TGBS_INFO_CONTRACT | TGBS_INFO_CPUS;
         domain->budget_valid = (info->available & required) == required;
         domain->budget_percent = info->total_budget_percent;
-        for (size_t j = 0; j < info->thread_count; j++)
-            read_task(snapshot, domain, info->threads[j]);
+        if (delegated) {
+            domain->task_count = info->thread_count;
+        } else {
+            for (size_t j = 0; j < info->thread_count; j++)
+                read_task(snapshot, domain, info->threads[j]);
+        }
     }
     tgbs_domain_list_free(domains, count);
 }
@@ -682,6 +687,11 @@ static void render(const struct snapshot *current, const struct snapshot *previo
 		printed_rows++;
 	}
 
+	if (delegated) {
+		printf("\nPer-task CPU samples are available on the host.\n");
+		return;
+	}
+
 	printf("\n%sTGBS TASKS%s  %s(kernel threads/processes in those domains only)%s\n",
 		color(C_BOLD), color(C_RESET), color(C_DIM), color(C_RESET));
 	printf(" %-14s %6s %-20s %-8s %4s %4s %7s %9s %8s %2s\n",
@@ -848,6 +858,7 @@ int main(int argc, char **argv)
 	override = getenv("TGBS_TOP_RUN_ROOT");
 	if (override != NULL && override[0] == '/')
 		run_root = override;
+	delegated = !cgroup_root && !run_root && tgbs_is_privileged_domain();
 	interactive = !batch && enable_interactive_terminal();
 	if (!interactive) {
 		batch = true;

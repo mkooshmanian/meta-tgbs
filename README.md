@@ -73,8 +73,9 @@ inherited by containers. Build shared configuration into the image.
 
 By default, a domain name identifies persistent storage. Stopping the domain
 removes its cgroup and runtime marker, but retains its upper and work directory.
-An exclusive storage lock is held by the supervisor through cleanup; OverlayFS
-also rejects active upper/work sharing. `tgbsctl run --ephemeral ...` uses a
+The domain runner is the host process that starts and manages the container. It
+holds an exclusive storage lock through cleanup. OverlayFS also rejects active
+upper/work sharing. `tgbsctl run --ephemeral ...` uses a
 private tmpfs upper without changing the stored persistent upper. The domain
 names `channels` and `rootfs` are reserved.
 
@@ -292,6 +293,51 @@ the current configuration from cgroupfs. The contract is volatile: normal
 domain cleanup removes it, including after a failed startup. If cgroup cleanup
 fails, it remains with the other ownership metadata.
 
+#### Domain identity
+
+Every container has a private `/run/tgbs/self` file containing its TGBS domain
+name followed by a newline. This is the name accepted by `tgbsctl inspect`
+and can differ from the container's hostname. The file is created on launch
+and recreated on reset.
+
+In C, `tgbs_is_domain()` checks the caller's domain identity.
+`tgbs_is_privileged_domain()` also checks the domain's launch profile.
+
+#### Privileged domains
+
+The host can delegate TGBS management when launching a domain:
+
+```sh
+tgbsctl run --name monitor --privileged --runtime-us 10000 --period-us 100000 /bin/sh
+```
+
+Set `"privileged": true` on the domain in a launcher configuration. In C, set
+`privileged = 1` in the domain spec passed to `tgbs_domain_run()`. The profile
+adds a read-only mount of the host's `/run/tgbs/domains`. Domains created after
+launch become visible through that mount. Channels continue to follow their
+source and destination assignments.
+
+From that domain, `tgbsctl list` and `inspect` return host snapshots for managed
+domains. The `Profile` line in `inspect` shows `standard` or `privileged`.
+`tgbs-top` shows domain totals. Run `tgbs-top` on the host for live
+per-task CPU and context-switch samples. The socket limits each snapshot to
+64 KiB, including the lists of host PIDs.
+
+The observation client uses `/run/tgbs/self` to find the calling domain's
+runner socket. It selects the privileged client when that domain has a
+privileged profile in the mounted metadata.
+The runner checks the caller's identity and the host's domain metadata
+for authorization.
+
+`pause`, `resume`, `set` and `reset` run through the target runner's existing
+`control.sock`. The server identifies the caller and checks its launch profile.
+`kill NAME` is reserved for the host, as are creation of domains, `attach`, and
+channel administration. `kill --self` retains its namespace-local behavior.
+Domain resource changes and lifecycle requests from a privileged domain require
+a live target runner. The host can still control orphaned domains directly.
+Pausing the caller's own domain requires another controller to resume it.
+Resetting its own domain ends the requesting process during the restart.
+
 #### Reset and recovery
 
 From the host, restart a domain's original entrypoint with:
@@ -306,18 +352,18 @@ contract, or `TGBS_RESET_KEEP` to use the current contract. Both operations are
 synchronous: success means resource configuration and entrypoint exec succeeded,
 not that the application is ready. A nonzero application exit after exec is an
 ordinary domain exit, rather than a reset startup failure. Resets require the
-original `tgbs_domain_run()` supervisor to remain alive. This works with direct
-library callers, `tgbsctl run`, and detached `tgbs-launcher` workers.
+original domain runner to remain alive. This works with direct library callers,
+`tgbsctl run`, and detached runners started by `tgbs-launcher`.
 
-Before stopping processes, the supervisor captures the complete current resource
+Before stopping processes, the runner captures the complete current resource
 contract in `/run/tgbs/domains/NAME/contract.saved`, using the same format and mode `0444`
 as the initial contract. The initial `contract` is never rewritten. Snapshot
 publication or contract-read failures leave a running instance untouched. Once
-the selected contract has been read, the supervisor stops every process,
+the selected contract has been read, the runner stops every process,
 including attached shells, removes the old cgroup, and makes a real launch
 attempt. There is no separate admission dry run. Recreating the cgroup removes
 per-CPU overrides introduced by earlier resource changes.
-Before removing the old cgroup, the supervisor explicitly zeros its default
+Before removing the old cgroup, the runner explicitly zeros its default
 and per-CPU runtimes. Removing the directory alone does not synchronously
 release the CPU controller's task group; retaining its reservation during the
 new launch could otherwise cause an admission failure.
@@ -333,7 +379,7 @@ A kept contract with zero runtime on every effective CPU fails with `EAGAIN`,
 since the replacement needs CPU time to reach exec.
 
 During replacement, `list`, `inspect`, and `tgbs-top` report `resetting`. If
-resource configuration, mount setup, or exec fails, the supervisor cleans up the
+resource configuration, mount setup, or exec fails, the runner cleans up the
 failed instance and reports `reset_failed`, with no running entrypoint. This is
 a retained logical domain, not a frozen process. `tgbsctl inspect NAME` exposes
 the last reset error; the C snapshot provides `reset_errno`. If cleanup itself
@@ -346,12 +392,12 @@ After a successful recovery, the next reset captures the then-current contract.
 `set`, `pause`, `resume`, and `attach` cannot run an instance in `reset_failed`.
 
 Named reset and kill requests use the private `/run/tgbs/domains/NAME/control.sock`
-handled by the existing supervisor. `control.lock` serializes lifecycle changes with resource
+handled by the existing runner. `control.lock` serializes lifecycle changes with resource
 setters; operations competing for this lock return `EBUSY`. Generation checks
 reject queued reset requests targeting an instance already replaced by another
-reset. A `state` marker records the supervisor PID/start time, lifecycle state,
-last reset error, and generation; observations verify the supervisor identity
-before using its reset state. With a live supervisor, named `kill` waits for
+reset. A `state` marker records the runner PID/start time, lifecycle state,
+last reset error, and generation; observations verify the runner's identity
+before using its reset state. With a live runner, named `kill` waits for
 cleanup even when no entrypoint exists. Cancellation through the original run's
 `cancel_fd` also terminates a domain waiting in `reset_failed`.
 
@@ -401,7 +447,7 @@ shell. Run this command as root on the host.
 
 Use `exit` or Ctrl-D to leave the attached shell; the main process keeps
 running. The command returns the shell's exit status. A paused domain must be
-resumed before attaching. If the main process exits, the existing supervisor
+resumed before attaching. If the main process exits, the existing runner
 cleans up the domain, including attached shells.
 
 Inside a container, `tgbsctl kill --self` terminates its PID namespace,
@@ -409,16 +455,16 @@ including PID 1, the caller, and attached shells.
 The equivalent C API is `tgbs_domain_kill_self()` in `<tgbs/domain.h>`;
 it returns only on failure, with `-1` and `errno`. Both require `CAP_SYS_BOOT`
 in the PID namespace's owning user namespace (retained for root by the runtime).
-The supervisor then removes the domain
+The runner then removes the domain
 and its runtime markers, retaining persistent storage as usual.
 
 This operation uses Linux's namespace-local `reboot(POWER_OFF)`, which forcibly
 terminates the namespace rather than powering off the machine. Before calling
 it, the library validates `/proc/self/ns/pid` as a PID namespace handle and
 refuses the initial PID namespace with `EPERM`, using Linux's public
-`PID_NS_INIT_INO` identifier. The supervisor observes SIGINT (CLI status 130),
+`PID_NS_INIT_INO` identifier. The runner observes SIGINT (CLI status 130),
 as specified for this namespace operation. There is no target argument, new
-mount, supervisor request, or fallback to host controls. All of cgroupfs
+mount, runner request, or fallback to host controls. All of cgroupfs
 remains read-only. Named controls such as `tgbsctl kill OTHER` remain host
 operations. If an application creates nested PID namespaces, only the calling
 namespace and its descendants are terminated.

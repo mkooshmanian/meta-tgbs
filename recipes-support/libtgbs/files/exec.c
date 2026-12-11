@@ -118,6 +118,10 @@ int tgbs_domain_exec(const char *name, const tgbs_exec_spec_t *spec, tgbs_exit_s
 	}
 
 	memset(status, 0, sizeof(*status));
+	if (tgbs_is_domain()) {
+		errno = EPERM;
+		return -1;
+	}
 	if (!valid_domain_name(name) || spec == NULL || spec->argv == NULL ||
 		spec->argv[0] == NULL || !spec->argv[0][0] || spec->cancel_fd < -1) {
 		errno = EINVAL;

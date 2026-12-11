@@ -488,6 +488,11 @@ int tgbs_channel_delete(const char *name)
 	int rc = -1;
 	int saved_errno;
 
+	if (tgbs_is_domain()) {
+		errno = EPERM;
+		return -1;
+	}
+
 	if (!is_valid_channel_name(name)) {
 		errno = EINVAL;
 		return -1;
@@ -747,6 +752,11 @@ int tgbs_channel_create(const tgbs_channel_spec_t *spec)
 	const char *active_name;
 	char path[PATH_MAX];
 	int lock = -1, owned = 0, result = -1, saved;
+
+	if (tgbs_is_domain()) {
+		errno = EPERM;
+		return -1;
+	}
 
 	if (spec == NULL || !is_valid_channel_name(spec->name) || !spec->source ||
 		!spec->destinations || spec->destination_count == 0 ||

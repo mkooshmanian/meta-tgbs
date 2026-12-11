@@ -4,8 +4,8 @@
  * tgbsctl - command-line interface to the daemonless TGBS runtime.
  *
  * Dispatch container and channel commands through libtgbs. The CLI handles
- * arguments, output and signal policy; libtgbs owns runtime operations,
- * lifecycle supervision and cleanup.
+ * arguments, output and signal policy. libtgbs implements the domain runner
+ * and other runtime operations.
  */
 
 #define _GNU_SOURCE
@@ -25,7 +25,7 @@ void usage(const char *prog)
 		"         --runtime-us RUNTIME --period-us PERIOD\n"
 		"         [--cpus CPU-LIST|inherit] [--reclaim BOOL]\n"
 		"         [--memory-max BYTES|max] [--pids-max COUNT|max]\n"
-		"         [--ephemeral]\n"
+		"         [--ephemeral] [--privileged]\n"
 		"         [--bind SOURCE:DESTINATION[:ro|rw] ...]\n"
 		"         COMMAND [ARGS...]\n"
 		"  %s attach NAME\n"
@@ -56,6 +56,7 @@ void usage(const char *prog)
 		"           in a TGBS cgroup named NAME under %s.\n"
 		"           Run options must follow 'run' and precede COMMAND.\n"
 		"           --ephemeral uses a private tmpfs upper instead of the reusable store.\n"
+		"           --privileged delegates domain observation, reset, pause, resume and set.\n"
 		"           --bind shares an existing host file or directory at an absolute container path.\n"
 		"           Binds are writable by default; ro makes the container mount read-only.\n"
 		"           Missing destination paths are created without following symlinks.\n"
@@ -73,7 +74,7 @@ void usage(const char *prog)
 		"  attach   Open /bin/sh in NAME's namespaces, rootfs, and TGBS cgroup.\n"
 		"           Exiting this shell leaves the main process running.\n"
 		"  inspect  Show the state, temporal contract, and processes for NAME.\n"
-		"  kill     Kill every process in NAME. The run supervisor then cleans up.\n"
+		"  kill     Kill every process in NAME. The domain runner then cleans up.\n"
 		"           --self kills only the calling container, including attached shells.\n"
 		"  reset    Restart NAME's entrypoint with its initial resource contract.\n"
 		"           --keep uses the current contract, saved before stopping processes.\n"

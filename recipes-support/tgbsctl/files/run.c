@@ -2,7 +2,7 @@
  * SPDX-License-Identifier: MIT
  *
  * Parse container launch options and call libtgbs's blocking run API.
- * The library supervises the domain through cleanup; the CLI handles signals
+ * The domain runner handles cleanup; the CLI handles signals
  * and translates the result into a command-line exit status.
  */
 
@@ -16,7 +16,7 @@
 
 int cmd_run(int argc, char **argv)
 {
-    enum { MEMORY = 256, PIDS, EPHEMERAL, BIND };
+    enum { MEMORY = 256, PIDS, EPHEMERAL, PRIVILEGED, BIND };
     static const struct option options[] = {
         {"name", required_argument, NULL, 'n'},
         {"hostname", required_argument, NULL, 'H'},
@@ -27,6 +27,7 @@ int cmd_run(int argc, char **argv)
         {"memory-max", required_argument, NULL, MEMORY},
         {"pids-max", required_argument, NULL, PIDS},
         {"ephemeral", no_argument, NULL, EPHEMERAL},
+        {"privileged", no_argument, NULL, PRIVILEGED},
         {"bind", required_argument, NULL, BIND},
         {"help", no_argument, NULL, 'h'},
         {NULL, 0, NULL, 0}
@@ -49,6 +50,7 @@ int cmd_run(int argc, char **argv)
         case MEMORY: if (cli_limit(optarg, &spec.memory_max)) goto invalid; break;
         case PIDS: if (cli_limit(optarg, &spec.pids_max)) goto invalid; break;
         case EPHEMERAL: spec.ephemeral = 1; break;
+        case PRIVILEGED: spec.privileged = 1; break;
         case BIND: {
             tgbs_bind_t *grown = reallocarray(binds, count + 1, sizeof(*binds));
             if (!grown) { result = cli_error("allocate binds"); goto out; }

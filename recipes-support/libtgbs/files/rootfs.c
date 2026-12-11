@@ -117,7 +117,7 @@ int rootfs_plan_prepare(const char *name, int ephemeral, struct rootfs_plan *pla
 	}
 
 	/* OverlayFS can clone a layer from an anonymous detached mount, but not
-	 * from a directory descriptor tied to the supervisor's mount namespace. */
+	 * from a directory descriptor tied to the runner's mount namespace. */
 	detached = (int)syscall(SYS_open_tree, plan->lower_fd, "",
 		OPEN_TREE_CLONE | OPEN_TREE_CLOEXEC | AT_EMPTY_PATH);
 	if (detached < 0) {

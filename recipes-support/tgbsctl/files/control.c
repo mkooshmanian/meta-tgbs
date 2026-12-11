@@ -2,8 +2,8 @@
  * SPDX-License-Identifier: MIT
  *
  * tgbsctl mutating commands for active TGBS domains.
- * Parse control values, call libtgbs and report the result. Domain lifecycle
- * supervision and cleanup remain with the blocking run call.
+ * Parse control values, call libtgbs and report the result. The domain runner
+ * owns the domain lifecycle and cleanup.
  */
 
 #define _GNU_SOURCE

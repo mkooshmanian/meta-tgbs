@@ -1,7 +1,7 @@
 /*
  * SPDX-License-Identifier: MIT
  *
- * TGBS domain creation, container setup, and lifecycle supervision.
+ * TGBS domain runner, from container setup through cleanup.
  */
 
 #define _GNU_SOURCE
@@ -381,6 +381,29 @@ static int setup_channel_mounts(const struct channel_mount_plan *plan)
 	return 0;
 }
 
+static int setup_domain_identity(const char *name)
+{
+	char identity[TGBS_DOMAIN_NAME_SIZE + 1];
+	int fd, saved, length;
+	ssize_t written;
+
+	fd = open(DOMAIN_SELF_PATH, O_WRONLY | O_CREAT | O_EXCL | O_CLOEXEC | O_NOFOLLOW, 0444);
+	if (fd < 0)
+		return -1;
+	length = snprintf(identity, sizeof(identity), "%s\n", name);
+	do {
+		written = write(fd, identity, (size_t)length);
+	} while (written < 0 && errno == EINTR);
+	saved = written == length ? 0 : (written < 0 ? errno : EIO);
+	if (close(fd) != 0 && !saved)
+		saved = errno;
+	if (saved) {
+		errno = saved;
+		return -1;
+	}
+	return 0;
+}
+
 static int setup_container_mounts(const struct channel_mount_plan *plan, struct rootfs_plan *rootfs,
 	const struct bind_mount_plan *binds)
 {
@@ -523,7 +546,7 @@ static int cleanup_metadata(const char *name)
 	const char *files[] = {
 		"main.pid", "main.pid.tmp", "contract", "contract.tmp",
 		"contract.saved", "contract.saved.tmp", "state", "state.tmp",
-		"control.sock", "control.lock"
+		"control.sock", "control.lock", DOMAIN_PRIVILEGED_MARKER
 	};
 
 	for (size_t i = 0; i < sizeof(files) / sizeof(files[0]); i++) {
@@ -713,7 +736,7 @@ static int start_instance(const tgbs_domain_spec_t *spec, struct rootfs_plan *ro
 	struct bind_mount_plan binds = { 0 };
 	struct domain_contract initial = { 0 };
 	char path[PATH_MAX];
-	int topology_fd = -1, cgroup_fd = -1, startup_fd = -1;
+	int topology_fd = -1, cgroup_fd = -1, startup_fd = -1, management_fd = -1;
 	int error_pipe[2] = { -1, -1 }, failure = 0;
 	unsigned long long starttime;
 	uint64_t token = 1;
@@ -723,6 +746,20 @@ static int start_instance(const tgbs_domain_spec_t *spec, struct rootfs_plan *ro
 			goto fail;
 	if (bind_mount_plan_prepare(&binds) != 0)
 		goto fail;
+	if (spec->privileged) {
+		struct mount_attr attributes = {
+			.attr_set = MOUNT_ATTR_RDONLY | MOUNT_ATTR_NOSUID | MOUNT_ATTR_NODEV |
+				MOUNT_ATTR_NOEXEC,
+			.propagation = MS_PRIVATE,
+		};
+
+		management_fd = (int)syscall(SYS_open_tree, AT_FDCWD, DOMAIN_ROOT,
+			OPEN_TREE_CLONE | OPEN_TREE_CLOEXEC);
+		if (management_fd < 0 ||
+		    syscall(SYS_mount_setattr, management_fd, "", AT_EMPTY_PATH, &attributes,
+			    sizeof(attributes)) != 0)
+			goto fail;
+	}
 	topology_fd = channel_topology_lock(1);
 	if (topology_fd < 0 || channel_mount_plan_prepare(spec->name, &channels) != 0)
 		goto fail;
@@ -761,8 +798,15 @@ static int start_instance(const tgbs_domain_spec_t *spec, struct rootfs_plan *ro
 		if (length != sizeof(token))
 			child_fail(error_pipe[1], length < 0 ? errno : EIO);
 		close(startup_fd);
-		if (setup_container_mounts(&channels, rootfs, &binds) != 0)
+		if (setup_container_mounts(&channels, rootfs, &binds) != 0 ||
+		    setup_domain_identity(spec->name) != 0)
 			child_fail(error_pipe[1], errno);
+		if (management_fd >= 0) {
+			if (mkdir(DOMAIN_ROOT, 0755) != 0 ||
+			    move_mount_to_path(management_fd, DOMAIN_ROOT) != 0)
+				child_fail(error_pipe[1], errno);
+			close(management_fd);
+		}
 		channel_mount_plan_close(&channels);
 		bind_mount_plan_close(&binds);
 		rootfs_plan_close(rootfs);
@@ -797,6 +841,8 @@ out:
 		close(startup_fd);
 	if (cgroup_fd >= 0)
 		close(cgroup_fd);
+	if (management_fd >= 0)
+		close(management_fd);
 	channel_mount_plan_close(&channels);
 	bind_mount_plan_close(&binds);
 	channel_topology_unlock(topology_fd);
@@ -816,6 +862,7 @@ int tgbs_domain_run(const tgbs_domain_spec_t *spec, tgbs_exit_status_t *status)
 	int own_metadata = 0, operation_fd = -1, listener = -1;
 	int client = -1, kill_client = -1, locked = 0, failure = 0, reset_failed = 0;
 	uint64_t generation = 1;
+	struct domain_message *message = NULL;
 
 	if (status == NULL) {
 		errno = EINVAL;
@@ -826,6 +873,7 @@ int tgbs_domain_run(const tgbs_domain_spec_t *spec, tgbs_exit_status_t *status)
 	    spec->argv[0] == NULL || !spec->argv[0][0] || spec->runtime_us == 0 ||
 	    spec->period_us == 0 || spec->runtime_us > spec->period_us || spec->reclaim < -1 ||
 	    spec->reclaim > 1 || (spec->ephemeral != 0 && spec->ephemeral != 1) ||
+	    (spec->privileged != 0 && spec->privileged != 1) ||
 	    (spec->bind_count && spec->binds == NULL) || spec->cancel_fd < -1 ||
 	    (spec->hostname && (!spec->hostname[0] || strlen(spec->hostname) > 64))) {
 		errno = EINVAL;
@@ -841,12 +889,27 @@ int tgbs_domain_run(const tgbs_domain_spec_t *spec, tgbs_exit_status_t *status)
 			return -1;
 		free_cpu_list(&cpus);
 	}
+	if (tgbs_is_domain()) {
+		errno = EPERM;
+		return -1;
+	}
+	message = malloc(sizeof(*message));
+	if (!message)
+		return -1;
 	if (verify_cgroup_env() != 0 || rootfs_plan_prepare(spec->name, spec->ephemeral, &rootfs) != 0)
 		goto fail;
 	if (mkdir_if_missing(DOMAIN_ROOT, 0755) != 0 ||
 	    domain_path(DOMAIN_ROOT, spec->name, "", path) != 0 || mkdir(path, 0755) != 0)
 		goto fail;
 	own_metadata = 1;
+	if (spec->privileged) {
+		if (domain_path(DOMAIN_ROOT, spec->name, DOMAIN_PRIVILEGED_MARKER, path) != 0)
+			goto fail;
+		int marker = open(path, O_WRONLY | O_CREAT | O_EXCL | O_CLOEXEC | O_NOFOLLOW, 0600);
+		if (marker < 0)
+			goto fail;
+		close(marker);
+	}
 	if (domain_path(DOMAIN_ROOT, spec->name, "control.lock", path) != 0)
 		goto fail;
 	operation_fd = open(path, O_RDWR | O_CREAT | O_EXCL | O_CLOEXEC | O_NOFOLLOW, 0600);
@@ -878,10 +941,16 @@ int tgbs_domain_run(const tgbs_domain_spec_t *spec, tgbs_exit_status_t *status)
 		};
 		int result;
 		do {
-			result = poll(fds, 4, -1);
+			/* A silent connection must not reserve control indefinitely. */
+			result = poll(fds, 4, client < 0 ? -1 : 1000);
 		} while (result < 0 && errno == EINTR);
 		if (result < 0)
 			goto fail;
+		if (result == 0) {
+			domain_control_reply(client, ETIMEDOUT);
+			client = -1;
+			continue;
+		}
 		if (fds[1].revents) {
 			if (fds[1].revents & POLLNVAL) {
 				errno = EBADF;
@@ -892,28 +961,43 @@ int tgbs_domain_run(const tgbs_domain_spec_t *spec, tgbs_exit_status_t *status)
 		}
 		if (fds[2].revents & POLLIN) {
 			client = domain_control_accept(listener);
-			if (client < 0 && errno != EAGAIN && errno != EWOULDBLOCK && errno != EPERM)
+			if (client < 0 && errno != EAGAIN && errno != EWOULDBLOCK &&
+			    errno != EINTR && errno != ECONNABORTED && errno != EPERM)
 				goto fail;
 			continue;
 		}
 		if (fds[3].revents) {
-			struct domain_request request;
-			ssize_t length;
-			do {
-				length = recv(client, &request, sizeof(request), MSG_TRUNC);
-			} while (length < 0 && errno == EINTR);
-			if (length < 0 && (errno == EAGAIN || errno == EWOULDBLOCK))
-				continue;
+			struct domain_request *request = &message->request;
+			enum domain_peer role;
+			size_t size;
 			int error = 0;
-			if (length != sizeof(request) || request.version != 1 || request.reserved != 0 ||
-			    (request.operation != DOMAIN_RESET && request.operation != DOMAIN_KILL) ||
-			    (request.flags & ~TGBS_RESET_KEEP) ||
-			    (request.operation == DOMAIN_KILL && request.flags)) {
-				domain_control_reply(client, EINVAL);
+
+			if (domain_control_receive(client, message, &size, &role) != 0) {
+				if (errno == EAGAIN || errno == EWOULDBLOCK)
+					continue;
+				error = errno;
+			} else if (request->version != 1 || request->reserved ||
+				   (request->operation == DOMAIN_RESET ?
+				    (request->flags & ~TGBS_RESET_KEEP) || size : request->flags) ||
+				   (request->operation == DOMAIN_KILL && size)) {
+				error = EINVAL;
+			} else if (request->operation == DOMAIN_KILL && role != DOMAIN_PEER_HOST) {
+				error = EPERM;
+			}
+			if (error) {
+				domain_control_reply(client, error);
 				client = -1;
 				continue;
 			}
-			if (request.generation != generation)
+			if (request->operation == DOMAIN_INSPECT) {
+				size_t reply_size = 0;
+				if (domain_inspect_pack(message->data, size, message->data, &reply_size) != 0)
+					error = errno;
+				domain_control_reply_data(client, error, message->data, reply_size);
+				client = -1;
+				continue;
+			}
+			if (request->generation != generation)
 				error = EBUSY;
 			else if (flock(operation_fd, LOCK_EX | LOCK_NB) != 0)
 				error = errno == EWOULDBLOCK ? EBUSY : errno;
@@ -923,10 +1007,19 @@ int tgbs_domain_run(const tgbs_domain_spec_t *spec, tgbs_exit_status_t *status)
 				continue;
 			}
 			locked = 1;
-			if (request.operation == DOMAIN_KILL) {
+			if (request->operation == DOMAIN_KILL) {
 				kill_client = client;
 				client = -1;
 				break;
+			}
+			if (request->operation != DOMAIN_RESET) {
+				if (domain_resource_apply(spec->name, request->operation, message->data, size) != 0)
+					error = errno;
+				flock(operation_fd, LOCK_UN);
+				locked = 0;
+				domain_control_reply(client, error);
+				client = -1;
+				continue;
 			}
 			struct domain_contract current = { 0 }, target = { 0 };
 			if (!reset_failed) {
@@ -938,7 +1031,7 @@ int tgbs_domain_run(const tgbs_domain_spec_t *spec, tgbs_exit_status_t *status)
 					error = errno;
 			}
 			if (!error) {
-				result = request.flags & TGBS_RESET_KEEP ?
+				result = request->flags & TGBS_RESET_KEEP ?
 					domain_contract_read_saved(spec->name, &target) :
 					domain_contract_read(spec->name, &target);
 				if (result != 0)
@@ -953,7 +1046,7 @@ int tgbs_domain_run(const tgbs_domain_spec_t *spec, tgbs_exit_status_t *status)
 				generation++;
 				if (stop_instance(spec->name, &instance, NULL) != 0 ||
 				    start_instance(spec, &rootfs, &target, &instance,
-						   operation_fd, listener, client) != 0 ||
+							   operation_fd, listener, client) != 0 ||
 				    domain_run_state_write(spec->name, TGBS_DOMAIN_RUNNING,
 							   0, generation) != 0) {
 					error = errno;
@@ -979,7 +1072,7 @@ int tgbs_domain_run(const tgbs_domain_spec_t *spec, tgbs_exit_status_t *status)
 		}
 		if (fds[0].revents) {
 			/* A normal entrypoint exit still ends the domain; only a reset
-			 * startup failure leaves an idle supervisor for recovery. */
+			 * startup failure leaves an idle runner for recovery. */
 			break;
 		}
 	}
@@ -988,6 +1081,7 @@ int tgbs_domain_run(const tgbs_domain_spec_t *spec, tgbs_exit_status_t *status)
 fail:
 	failure = errno ? errno : EIO;
 out:
+	free(message);
 	if (listener >= 0)
 		close(listener);
 	if (operation_fd >= 0 && !locked) {

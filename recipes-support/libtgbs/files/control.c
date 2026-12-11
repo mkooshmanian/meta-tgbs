@@ -5,7 +5,7 @@
  *
  * Resource operations hold the per-domain operation lock, then act directly
  * on cgroupfs after checking ownership and readiness. Reset and named kill
- * are requests to the blocking run supervisor, which owns lifecycle cleanup.
+ * are requests to the domain runner, which owns lifecycle cleanup.
  */
 
 #define _GNU_SOURCE
@@ -441,12 +441,16 @@ int tgbs_domain_reset(const char *name, unsigned int flags)
 
 int tgbs_domain_kill(const char *name)
 {
+	if (tgbs_is_domain()) {
+		errno = EPERM;
+		return -1;
+	}
 	if (domain_control_request(name, DOMAIN_KILL, 0) == 0)
 		return 0;
 	if (errno != ENOENT && errno != ECONNREFUSED && errno != ESTALE)
 		return -1;
-	/* An orphan may have lost its supervisor. Retain the ability to kill its
-	 * processes; only a live supervisor can perform full lifecycle cleanup. */
+	/* An orphan may have lost its runner. Retain the ability to kill its
+	 * processes; only a live runner can perform full lifecycle cleanup. */
 	int lock = domain_operation_lock(name);
 	if (lock < 0 && errno != ENOENT)
 		return -1;
@@ -454,74 +458,133 @@ int tgbs_domain_kill(const char *name)
 	return lock >= 0 ? control_finish(lock, result) : result;
 }
 
-int tgbs_domain_pause(const char *name)
+/* Called with the target's operation lock held, either locally or by its
+ * runner. Decode only the payload defined for the selected operation. */
+int domain_resource_apply(const char *name, unsigned int operation,
+			  const void *data, size_t size)
 {
+	uint64_t value[2];
+
+	switch (operation) {
+	case DOMAIN_PAUSE:
+	case DOMAIN_RESUME:
+		if (!size)
+			return freeze_domain(name, operation == DOMAIN_PAUSE);
+		break;
+	case DOMAIN_SET_CPUS:
+		if (size && memchr(data, 0, size) == (const char *)data + size - 1)
+			return set_cpus(name, data);
+		break;
+	case DOMAIN_SET_CPU_RUNTIMES:
+		if (size && size % sizeof(uint64_t) == 0) {
+			uint64_t *values = malloc(size);
+			if (!values)
+				return -1;
+			memcpy(values, data, size);
+			int result = set_cpu_runtimes(name, values, size / sizeof(*values));
+			int saved = errno;
+			free(values);
+			errno = saved;
+			return result;
+		}
+		break;
+	case DOMAIN_SET_RUNTIME:
+	case DOMAIN_SET_PERIOD:
+	case DOMAIN_SET_RECLAIM:
+		if (size != sizeof(value[0]))
+			break;
+		memcpy(value, data, size);
+		if (operation == DOMAIN_SET_RUNTIME)
+			return set_runtime(name, value[0]);
+		if (operation == DOMAIN_SET_PERIOD)
+			return set_period(name, value[0]);
+		if (value[0] <= 1)
+			return set_reclaim(name, (int)value[0]);
+		break;
+	case DOMAIN_SET_MEMORY_MAX:
+	case DOMAIN_SET_PIDS_MAX:
+		if (size != sizeof(value))
+			break;
+		memcpy(value, data, size);
+		if (value[1] <= 1)
+			return set_limit(name, operation == DOMAIN_SET_MEMORY_MAX ? "memory.max" : "pids.max",
+				(tgbs_limit_t){ .value = value[0], .unlimited = (int)value[1] });
+		break;
+	default:
+		break;
+	}
+	errno = EINVAL;
+	return -1;
+}
+
+static int resource_command(const char *name, unsigned int operation,
+			    const void *data, size_t size)
+{
+	if (tgbs_is_privileged_domain())
+		return domain_control_call(name, operation, 0, data, size, NULL, 0, NULL);
+
 	int lock = domain_operation_lock(name);
 	if (lock < 0)
 		return -1;
-	return control_finish(lock, freeze_domain(name, 1));
+	return control_finish(lock, domain_resource_apply(name, operation, data, size));
+}
+
+int tgbs_domain_pause(const char *name)
+{
+	return resource_command(name, DOMAIN_PAUSE, NULL, 0);
 }
 
 int tgbs_domain_resume(const char *name)
 {
-	int lock = domain_operation_lock(name);
-	if (lock < 0)
-		return -1;
-	return control_finish(lock, freeze_domain(name, 0));
+	return resource_command(name, DOMAIN_RESUME, NULL, 0);
 }
 
 int tgbs_domain_set_runtime(const char *name, uint64_t value)
 {
-	int lock = domain_operation_lock(name);
-	if (lock < 0)
-		return -1;
-	return control_finish(lock, set_runtime(name, value));
+	return resource_command(name, DOMAIN_SET_RUNTIME, &value, sizeof(value));
 }
 
 int tgbs_domain_set_cpu_runtimes(const char *name, const uint64_t *values, size_t count)
 {
-	int lock = domain_operation_lock(name);
-	if (lock < 0)
+	if (!values || count > SIZE_MAX / sizeof(*values)) {
+		errno = EINVAL;
 		return -1;
-	return control_finish(lock, set_cpu_runtimes(name, values, count));
+	}
+	/* Preserve the local API without copying the caller's array. */
+	if (!tgbs_is_privileged_domain()) {
+		int lock = domain_operation_lock(name);
+		if (lock < 0)
+			return -1;
+		return control_finish(lock, set_cpu_runtimes(name, values, count));
+	}
+	return domain_control_call(name, DOMAIN_SET_CPU_RUNTIMES, 0, values,
+				   count * sizeof(*values), NULL, 0, NULL);
 }
 
 int tgbs_domain_set_period(const char *name, uint64_t value)
 {
-	int lock = domain_operation_lock(name);
-	if (lock < 0)
-		return -1;
-	return control_finish(lock, set_period(name, value));
+	return resource_command(name, DOMAIN_SET_PERIOD, &value, sizeof(value));
 }
 
 int tgbs_domain_set_cpus(const char *name, const char *cpus)
 {
-	int lock = domain_operation_lock(name);
-	if (lock < 0)
-		return -1;
-	return control_finish(lock, set_cpus(name, cpus));
+	return resource_command(name, DOMAIN_SET_CPUS, cpus, cpus ? strlen(cpus) + 1 : 0);
 }
 
 int tgbs_domain_set_reclaim(const char *name, int reclaim)
 {
-	int lock = domain_operation_lock(name);
-	if (lock < 0)
-		return -1;
-	return control_finish(lock, set_reclaim(name, reclaim));
+	uint64_t value = reclaim;
+	return resource_command(name, DOMAIN_SET_RECLAIM, &value, sizeof(value));
 }
 
 int tgbs_domain_set_memory_max(const char *name, tgbs_limit_t limit)
 {
-	int lock = domain_operation_lock(name);
-	if (lock < 0)
-		return -1;
-	return control_finish(lock, set_limit(name, "memory.max", limit));
+	uint64_t value[] = { limit.value, limit.unlimited };
+	return resource_command(name, DOMAIN_SET_MEMORY_MAX, value, sizeof(value));
 }
 
 int tgbs_domain_set_pids_max(const char *name, tgbs_limit_t limit)
 {
-	int lock = domain_operation_lock(name);
-	if (lock < 0)
-		return -1;
-	return control_finish(lock, set_limit(name, "pids.max", limit));
+	uint64_t value[] = { limit.value, limit.unlimited };
+	return resource_command(name, DOMAIN_SET_PIDS_MAX, value, sizeof(value));
 }

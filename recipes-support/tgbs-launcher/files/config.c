@@ -214,13 +214,14 @@ static int parse_domain(struct json_object *object, const char *where,
 	const char *entrypoint;
 	*spec = (tgbs_domain_spec_t)TGBS_DOMAIN_SPEC_INIT;
 	if (keys(object, where, (const char *[]) {"name", "entrypoint", "args", "runtime_us",
-		"period_us", "cpus", "reclaim", "memory_max", "pids_max", "extra", NULL}) ||
+		"period_us", "cpus", "reclaim", "memory_max", "pids_max", "privileged", "extra", NULL}) ||
 		string_field(object, "name", 1, where, &spec->name) ||
 		string_field(object, "entrypoint", 1, where, &entrypoint) ||
 		string_field(object, "cpus", 0, where, &spec->cpus) ||
 		number_field(object, "runtime_us", 1, where, &spec->runtime_us) ||
 		number_field(object, "period_us", 1, where, &spec->period_us) ||
 		bool_field(object, "reclaim", where, &spec->reclaim) ||
+		bool_field(object, "privileged", where, &spec->privileged) ||
 		limit_field(object, "memory_max", where, &spec->memory_max) ||
 		limit_field(object, "pids_max", where, &spec->pids_max) ||
 		field(object, "args", json_type_array, 0, where, &args))

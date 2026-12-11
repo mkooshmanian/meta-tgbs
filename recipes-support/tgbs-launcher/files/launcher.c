@@ -38,7 +38,7 @@ static int signals_begin(void)
 	for (size_t i = 0; i < sizeof(signals) / sizeof(signals[0]); i++)
 		if (sigaction(signals[i], &action, NULL) != 0)
 			return -1;
-	/* Each worker has its own cancellation descriptor. No parent lifetime
+	/* Each runner has its own cancellation descriptor. No parent lifetime
 	 * or other domain's exit can trigger it. */
 	return signalfd(-1, &mask, SFD_CLOEXEC | SFD_NONBLOCK);
 }
@@ -84,38 +84,38 @@ static int launch(struct launcher_config *config, int config_fd)
 		fflush(NULL);
 		pid_t pid = fork();
 		if (pid < 0) {
-			result = error("fork worker");
+			result = error("fork runner");
 			continue;
 		}
 		if (pid == 0) {
 			close(config_fd);
 			if (setsid() < 0)
-				_exit(error("detach worker session"));
+				_exit(error("detach runner session"));
 			int signal_fd = signals_begin();
 			if (signal_fd < 0)
-				_exit(error("prepare worker signals"));
+				_exit(error("prepare runner signals"));
 			tgbs_domain_spec_t spec = config->domains[i];
 			spec.cancel_fd = signal_fd;
 			/* Linux comm allows 15 visible bytes; keep the -run suffix. */
 			char process_name[16];
 			snprintf(process_name, sizeof(process_name), "%.11s-run", spec.name);
 			if (prctl(PR_SET_NAME, process_name, 0L, 0L, 0L) != 0)
-				error("name worker");
+				error("name runner");
 			int rc = run_domain(spec);
 			close(signal_fd);
 			_exit(rc);
 		}
 		launched++;
-		fprintf(stderr, "tgbs-launcher: launching domain %s (worker %ld)\n",
+		fprintf(stderr, "tgbs-launcher: launching domain %s (runner %ld)\n",
 			config->domains[i].name, (long)pid);
 	}
-	/* Workers are adopted by init after this parent exits. They retain the
+	/* Runners are adopted by init after this parent exits. They retain the
 	 * caller's stdio and own their domain's blocking run through cleanup.
 	 * Channels must remain available for them and for later tgbsctl runs. */
 	if (launched)
 		return result;
 rollback:
-	/* No worker was launched, so only our newly created channels are removed. */
+	/* No runner was launched, so only our newly created channels are removed. */
 	while (created) {
 		const char *name = config->channels[--created].name;
 		if (tgbs_channel_delete(name) != 0) {
@@ -155,7 +155,7 @@ int main(int argc, char **argv)
 		fprintf(stderr, "tgbs-launcher: configuration must be a regular file\n");
 		goto out;
 	}
-	/* Advisory, inode-based lock during launch only. Workers close this fd;
+	/* Advisory, inode-based lock during launch only. Runners close this fd;
 	 * libtgbs independently enforces exclusive ownership of each domain. */
 	if (!check && flock(fd, LOCK_EX | LOCK_NB) != 0) {
 		error("lock configuration (another launcher may be using it)");

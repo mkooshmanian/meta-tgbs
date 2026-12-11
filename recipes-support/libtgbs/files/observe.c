@@ -309,6 +309,8 @@ static int inspect_domain(
 
 	strcpy(info->name, name);
 	info->state = TGBS_DOMAIN_INITIALIZING;
+	info->privileged = domain_has_privileged_marker(run_root, name, &st);
+
 	domain_path(cgroup_root, name, "", path);
 	int exists = stat(path, &st) == 0 && S_ISDIR(st.st_mode);
 	int populated = read_event(cgroup_root, name, "populated");
@@ -366,7 +368,7 @@ static int inspect_domain(
 	}
 
 	/* A recoverable domain can outlive every instance and even its cgroup.
-	 * Trust lifecycle state only while its recorded supervisor identity lives. */
+	 * Use the recorded lifecycle state only while its runner is alive. */
 	tgbs_domain_state_t run_state;
 	int reset_error;
 	uint64_t generation;
@@ -494,6 +496,219 @@ fail:
 	return -1;
 }
 
+/* The socket is local. Encode the snapshot explicitly, without the pointers
+ * and padding in tgbs_domain_info_t. The arrays follow the fixed header. */
+#define SNAPSHOT_VALUES(X) \
+	X(uint64_t, main_starttime) \
+	X(uint64_t, default_runtime_us) \
+	X(uint64_t, period_us) \
+	X(uint64_t, usage_us) \
+	X(uint64_t, memory_current) \
+	X(uint64_t, memory_peak) \
+	X(uint64_t, pids_current) \
+	X(double, total_budget_percent) \
+	X(uint32_t, available) \
+	X(uint32_t, state) \
+	X(int32_t, main_pid) \
+	X(int32_t, reclaim) \
+	X(int32_t, reset_errno)
+
+struct domain_snapshot {
+#define DECLARE(type, field) type field;
+	SNAPSHOT_VALUES(DECLARE)
+#undef DECLARE
+	uint32_t cpu_count, process_count, thread_count, command_length;
+	uint32_t unlimited_memory, unlimited_pids;
+	uint32_t privileged;
+	uint64_t memory_max, pids_max;
+	char cpus[TGBS_CPU_LIST_SIZE];
+};
+
+struct budget_snapshot {
+	uint64_t runtime_us;
+	uint32_t cpu, enabled;
+};
+
+static size_t snapshot_length(const struct domain_snapshot *snapshot)
+{
+	const uint32_t counts[] = { snapshot->cpu_count, snapshot->process_count,
+		snapshot->thread_count, snapshot->command_length };
+	const size_t widths[] = { sizeof(struct budget_snapshot), sizeof(pid_t), sizeof(pid_t), 1 };
+	size_t length = sizeof(*snapshot);
+
+	for (size_t i = 0; i < sizeof(counts) / sizeof(counts[0]); i++) {
+		if (counts[i] > (DOMAIN_CONTROL_DATA_MAX - length) / widths[i])
+			return 0;
+		length += counts[i] * widths[i];
+	}
+	return length;
+}
+
+int domain_inspect_pack(const void *request, size_t size, void *reply, size_t *reply_size)
+{
+	const char *name = request;
+	struct domain_snapshot snapshot;
+	tgbs_domain_info_t *info;
+	unsigned char *cursor = reply;
+	int result = -1;
+
+	if (!size || size > TGBS_DOMAIN_NAME_SIZE || memchr(name, 0, size) != name + size - 1) {
+		errno = EINVAL;
+		return -1;
+	}
+	if (inspect_domain(CG_ROOT, DOMAIN_ROOT, name, &info) != 0)
+		return -1;
+
+	memset(&snapshot, 0, sizeof(snapshot));
+#define COPY(type, field) snapshot.field = info->field;
+	SNAPSHOT_VALUES(COPY)
+#undef COPY
+	memcpy(snapshot.cpus, info->cpus, sizeof(snapshot.cpus));
+	snapshot.memory_max = info->memory_max.value;
+	snapshot.pids_max = info->pids_max.value;
+	snapshot.unlimited_memory = info->memory_max.unlimited;
+	snapshot.unlimited_pids = info->pids_max.unlimited;
+	snapshot.privileged = info->privileged;
+	size_t command_length = info->command ? strlen(info->command) + 1 : 0;
+	if (info->cpu_count > UINT32_MAX || info->process_count > UINT32_MAX ||
+	    info->thread_count > UINT32_MAX || command_length > UINT32_MAX) {
+		errno = EOVERFLOW;
+		goto out;
+	}
+	snapshot.cpu_count = info->cpu_count;
+	snapshot.process_count = info->process_count;
+	snapshot.thread_count = info->thread_count;
+	snapshot.command_length = command_length;
+	*reply_size = snapshot_length(&snapshot);
+	if (!*reply_size) {
+		errno = EOVERFLOW;
+		goto out;
+	}
+	memcpy(cursor, &snapshot, sizeof(snapshot));
+	cursor += sizeof(snapshot);
+	for (size_t i = 0; i < info->cpu_count; i++) {
+		const tgbs_cpu_budget_t *cpu = &info->cpu_budgets[i];
+		struct budget_snapshot budget = { .runtime_us = cpu->runtime_us,
+			.cpu = cpu->cpu, .enabled = cpu->enabled };
+		memcpy(cursor, &budget, sizeof(budget));
+		cursor += sizeof(budget);
+	}
+	if (info->process_count) {
+		memcpy(cursor, info->processes, info->process_count * sizeof(pid_t));
+		cursor += info->process_count * sizeof(pid_t);
+	}
+	if (info->thread_count) {
+		memcpy(cursor, info->threads, info->thread_count * sizeof(pid_t));
+		cursor += info->thread_count * sizeof(pid_t);
+	}
+	if (info->command)
+		memcpy(cursor, info->command, command_length);
+	result = 0;
+
+out:
+	int saved = errno;
+	tgbs_domain_info_free(info);
+	errno = saved;
+	return result;
+}
+
+int domain_inspect_remote(const char *name, tgbs_domain_info_t **out)
+{
+	struct domain_snapshot snapshot;
+	unsigned char *reply;
+	const unsigned char *cursor;
+	tgbs_domain_info_t *info = NULL;
+	size_t length;
+
+	if (!out) {
+		errno = EINVAL;
+		return -1;
+	}
+	*out = NULL;
+	if (!valid_domain_name(name)) {
+		errno = EINVAL;
+		return -1;
+	}
+	reply = malloc(DOMAIN_CONTROL_DATA_MAX);
+	if (!reply)
+		return -1;
+	if (domain_control_call(NULL, DOMAIN_INSPECT, 0, name, strlen(name) + 1,
+				reply, DOMAIN_CONTROL_DATA_MAX, &length) != 0)
+		goto fail;
+	if (length < sizeof(snapshot))
+		goto malformed;
+	memcpy(&snapshot, reply, sizeof(snapshot));
+	if (snapshot_length(&snapshot) != length || snapshot.state > TGBS_DOMAIN_RESET_FAILED ||
+	    snapshot.unlimited_memory > 1 || snapshot.unlimited_pids > 1 || snapshot.privileged > 1 ||
+	    !memchr(snapshot.cpus, 0, sizeof(snapshot.cpus)) ||
+	    (snapshot.command_length && reply[length - 1] != 0))
+		goto malformed;
+
+	info = calloc(1, sizeof(*info));
+	if (!info)
+		goto fail;
+	strcpy(info->name, name);
+#define COPY(type, field) info->field = snapshot.field;
+	SNAPSHOT_VALUES(COPY)
+#undef COPY
+	memcpy(info->cpus, snapshot.cpus, sizeof(info->cpus));
+	info->memory_max = (tgbs_limit_t){ snapshot.memory_max, snapshot.unlimited_memory };
+	info->pids_max = (tgbs_limit_t){ snapshot.pids_max, snapshot.unlimited_pids };
+	info->privileged = snapshot.privileged;
+	info->cpu_count = snapshot.cpu_count;
+	info->process_count = snapshot.process_count;
+	info->thread_count = snapshot.thread_count;
+	cursor = reply + sizeof(snapshot);
+	if (info->cpu_count) {
+		info->cpu_budgets = calloc(info->cpu_count, sizeof(*info->cpu_budgets));
+		if (!info->cpu_budgets)
+			goto fail;
+		for (size_t i = 0; i < info->cpu_count; i++) {
+			struct budget_snapshot budget;
+			memcpy(&budget, cursor, sizeof(budget));
+			cursor += sizeof(budget);
+			info->cpu_budgets[i] = (tgbs_cpu_budget_t){ .cpu = budget.cpu,
+				.runtime_us = budget.runtime_us, .enabled = budget.enabled };
+		}
+	}
+	if (info->process_count) {
+		size_t size = info->process_count * sizeof(*info->processes);
+		info->processes = malloc(size);
+		if (!info->processes)
+			goto fail;
+		memcpy(info->processes, cursor, size);
+		cursor += size;
+	}
+	if (info->thread_count) {
+		size_t size = info->thread_count * sizeof(*info->threads);
+		info->threads = malloc(size);
+		if (!info->threads)
+			goto fail;
+		memcpy(info->threads, cursor, size);
+		cursor += size;
+	}
+	if (snapshot.command_length) {
+		info->command = malloc(snapshot.command_length);
+		if (!info->command)
+			goto fail;
+		memcpy(info->command, cursor, snapshot.command_length);
+	}
+	*out = info;
+	free(reply);
+	return 0;
+
+malformed:
+	errno = EPROTO;
+fail:
+	int saved = errno;
+	tgbs_domain_info_free(info);
+	free(reply);
+	errno = saved;
+	return -1;
+}
+
+#undef SNAPSHOT_VALUES
+
 void tgbs_domain_list_free(tgbs_domain_info_t **domains, size_t count)
 {
 	for (size_t i = 0; i < count; i++) {
@@ -509,6 +724,7 @@ int tgbs_domain_list_at(
 	DIR *dir;
 	struct dirent *entry;
 	int saved_errno;
+	int delegated = cgroup_root == NULL && run_root == NULL && tgbs_is_privileged_domain();
 
 	if (out) {
 		*out = NULL;
@@ -560,7 +776,9 @@ int tgbs_domain_list_at(
 
 		tgbs_domain_info_t *info;
 
-		if (inspect_domain(cgroup_root, run_root, entry->d_name, &info) != 0) {
+		int result = delegated ? domain_inspect_remote(entry->d_name, &info) :
+			inspect_domain(cgroup_root, run_root, entry->d_name, &info);
+		if (result != 0) {
 			if (errno == ENOENT || errno == ENOTDIR) {
 				continue;
 			}
@@ -594,10 +812,12 @@ fail:
 
 int tgbs_domain_inspect(const char *name, tgbs_domain_info_t **info)
 {
+	if (tgbs_is_privileged_domain())
+		return domain_inspect_remote(name, info);
 	return inspect_domain(CG_ROOT, DOMAIN_ROOT, name, info);
 }
 
 int tgbs_domain_list(tgbs_domain_info_t ***domains, size_t *count)
 {
-	return tgbs_domain_list_at(CG_ROOT, DOMAIN_ROOT, domains, count);
+	return tgbs_domain_list_at(NULL, NULL, domains, count);
 }

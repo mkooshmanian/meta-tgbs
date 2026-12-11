@@ -82,8 +82,9 @@ int cmd_inspect(const char *name)
     tgbs_domain_info_t *info;
     if (tgbs_domain_inspect(name, &info)) return cli_error("inspect domain");
     unsigned int flags = info->available;
-    printf("Name:        %s\nState:       %s\nMain PID:    %d\n", info->name,
-           tgbs_domain_state_name(info->state), info->main_pid);
+    printf("Name:        %s\nState:       %s\nProfile:     %s\nMain PID:    %d\n", info->name,
+           tgbs_domain_state_name(info->state),
+           info->privileged ? "privileged" : "standard", info->main_pid);
     if (info->reset_errno)
         printf("Reset error: %s (%d)\n", strerror(info->reset_errno), info->reset_errno);
     printf("Default runtime: %lld us\nPeriod:      %lld us\n",
