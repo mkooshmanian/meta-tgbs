@@ -184,6 +184,41 @@ tgbsctl set worker pids-max max
 tgbsctl attach worker
 ```
 
+Before starting the entrypoint, libtgbs saves the initial resource contract in
+`/run/tgbs/NAME/contract`. This applies to `tgbs-launcher`, `tgbsctl run`, and
+direct `tgbs_domain_run()` callers. The file is published atomically with mode
+`0444`, after resource configuration succeeds and before named controls become
+available. Failure to capture or publish the contract fails domain startup.
+
+The contract uses a versioned `key=value` text format. For example:
+
+```text
+format=1
+runtime_us=20000
+period_us=100000
+cpus=0
+reclaim=0
+memory_max=268435456
+pids_max=128
+```
+
+`runtime_us` is the default CPU runtime. Any per-CPU overrides are recorded as
+additional `cpu_runtime_us=CPU RUNTIME_US` lines, ordered by CPU ID; no lines
+means no overrides. `cpus=inherit` preserves the startup request to use the
+parent's effective CPUs, rather than freezing its resolved CPU list. Explicit
+CPU lists are recorded from `cpuset.cpus`, without filtering out offline CPUs.
+`reclaim` records the actual initial `0` or `1`, including when the caller
+leaves the kernel default unchanged. Memory and PID limits use decimal values
+or `max` for unlimited. Entry arguments, filesystem mounts, and storage contents
+are outside this resource contract.
+
+Resource setters, including `tgbsctl set`, change only the current cgroup
+configuration and never rewrite the initial contract. Observation still reads
+the current configuration from cgroupfs. The contract is volatile: normal
+domain cleanup removes it, including after a failed startup. If cgroup cleanup
+fails, it remains with the other ownership metadata. No reset command or
+`contract.saved` snapshot is introduced yet.
+
 `list` separates the default runtime (`DEFAULT_US`) from the runtime of the
 effective CPUs (`RUNTIME_US`). Uniform effective runtimes appear as one value;
 different runtimes appear as `0=40000,1=20000`. `inspect` labels the default

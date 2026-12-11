@@ -62,6 +62,9 @@ typedef struct {
  * A child command's nonzero exit is a successful runtime operation. Setup or
  * exec failure returns -1, distinct from the command exiting with code 127.
  * On error status is still initialized; cleanup_errno reports failed cleanup.
+ * Before starting the child, saves the initial resource contract read-only in
+ * /run/tgbs/NAME/contract. Resource setters never update that initial contract;
+ * normal domain cleanup removes it along with the runtime markers.
  * Cancellation kills the entire cgroup and reaps the child before return.
  * The descriptor is borrowed and never read or closed by the library.
  * EINTR alone does not cancel. The API cannot clean up after caller SIGKILL.

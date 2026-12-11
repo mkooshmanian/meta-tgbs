@@ -1,10 +1,11 @@
 /*
  * Private runtime declarations; never installed as public headers.
  *
- * cgroupfs under CG_ROOT is the single source of truth for resource and task
- * state. RUN_ROOT holds volatile domain ownership markers and immutable
- * communication-channel contracts. A main.pid marker records information the
- * kernel cannot rebuild: the forked leader PID plus its /proc
+ * cgroupfs under CG_ROOT is the source of truth for current resource and task
+ * state. RUN_ROOT holds volatile domain ownership markers, initial domain
+ * resource contracts and immutable communication-channel contracts.
+ * A main.pid marker records information the kernel cannot rebuild:
+ * the forked leader PID plus its /proc
  * starttime, used to verify the main process identity across PID reuse.
  */
 
@@ -18,6 +19,7 @@
 #include "channel.h"
 #include "channel-contract.h"
 #include "cpu-runtime.h"
+#include "domain-contract.h"
 
 #ifndef CG_ROOT
 #define CG_ROOT "/sys/fs/cgroup"

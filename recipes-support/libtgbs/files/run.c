@@ -480,9 +480,9 @@ static int cleanup_cgroup(const char *name)
 static int cleanup_metadata(const char *name)
 {
 	char path[PATH_MAX];
-	const char *files[] = { "main.pid", "main.pid.tmp" };
+	const char *files[] = { "main.pid", "main.pid.tmp", "contract", "contract.tmp" };
 
-	for (size_t i = 0; i < 2; i++) {
+	for (size_t i = 0; i < sizeof(files) / sizeof(files[0]); i++) {
 		snprintf(path, sizeof(path), "%s/%s/%s", RUN_ROOT, name, files[i]);
 		if (unlink(path) != 0 && errno != ENOENT) {
 			return -1;
@@ -533,6 +533,7 @@ int tgbs_domain_run(const tgbs_domain_spec_t *spec, tgbs_exit_status_t *status)
 	struct rootfs_plan rootfs = { -1, -1, -1, -1, -1 };
 	struct channel_mount_plan channel_mounts = { 0 };
 	struct bind_mount_plan binds = { 0 };
+	struct domain_contract contract = { 0 };
 	char path[PATH_MAX], memory_max[32], pids_max[32];
 	int topology_fd = -1, cgroup_fd = -1, startup_fd = -1;
 	int error_pipe[2] = { -1, -1 };
@@ -670,6 +671,14 @@ int tgbs_domain_run(const tgbs_domain_spec_t *spec, tgbs_exit_status_t *status)
 		goto fail;
 	}
 
+	/* Publish the initial contract before main.pid enables named controls and
+	 * before any container process starts. Later set operations leave it alone. */
+	if (domain_contract_capture(spec, &contract) != 0 ||
+	    domain_contract_write(spec->name, &contract) != 0) {
+		goto fail;
+	}
+	domain_contract_free(&contract);
+
 	snprintf(path, sizeof(path), "%s/%s", CG_ROOT, spec->name);
 	cgroup_fd = open(path, O_RDONLY | O_DIRECTORY | O_CLOEXEC);
 	if (cgroup_fd < 0) {
@@ -800,6 +809,7 @@ out:
 	channel_topology_unlock(topology_fd);
 	bind_mount_plan_close(&binds);
 	rootfs_plan_close(&rootfs);
+	domain_contract_free(&contract);
 	if (!failure) {
 		failure = status->cleanup_errno;
 	}
