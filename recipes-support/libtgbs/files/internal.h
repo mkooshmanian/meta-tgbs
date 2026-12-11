@@ -30,9 +30,8 @@
 #define RUN_ROOT "/run/tgbs"
 #endif
 
-/* Original image mount retained by tgbs-preinit, never the host overlay. */
-#define ROOTFS_LOWER RUN_ROOT "/rootfs/base"
-#define ROOTFS_STORE "/var/lib/tgbs"
+/* Image integration supplies the immutable base and the configured store. */
+#include "rootfs-config.h"
 
 struct rootfs_plan {
 	int lower_fd;

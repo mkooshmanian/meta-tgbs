@@ -95,8 +95,9 @@ enum {
  * contract with TGBS_RESET_KEEP. Blocks until exec succeeds or startup fails.
  * On restart failure, run remains alive in RESET_FAILED for retry or kill;
  * KEEP then uses the last complete contract saved before stopping processes.
- * Entry arguments and binds come from the original run; persistent storage
- * is retained, ephemeral storage and private volatile mounts are recreated.
+ * Entry arguments and binds come from the original run; reusable storage
+ * is retained until its configured store is lost (reboot for tmpfs);
+ * ephemeral storage and private volatile mounts are recreated.
  * Resource operations concurrent with reset return EBUSY. */
 int tgbs_domain_reset(const char *name, unsigned int flags);
 /* Terminate the caller's PID namespace, including PID 1 and attached

@@ -34,12 +34,13 @@ TGBS_PATCH_DIR = "${WORKDIR}/TGBS-patch-tgbs-v${TGBS_VERSION}-k${LINUX_VERSION}/
 # Start from the selected machine's minimal defconfig.  The kernel class runs
 # olddefconfig after the fragments have been merged, filling unspecified
 # symbols from their Kconfig defaults.
-TGBS_MACHINE_DEFCONFIG:qemuarm32 = "machines/qemuarm32_defconfig"
-TGBS_MACHINE_DEFCONFIG:zybo-z7 = "machines/zybo_z7_defconfig"
+TGBS_MACHINE_DEFCONFIG ?= ""
 
-SRC_URI += "file://${TGBS_MACHINE_DEFCONFIG}"
+SRC_URI += "${@'file://' + d.getVar('TGBS_MACHINE_DEFCONFIG') if d.getVar('TGBS_MACHINE_DEFCONFIG') else ''}"
 
-COMPATIBLE_MACHINE = "^(qemuarm32|zybo-z7)$"
+# A BSP opting into this kernel supplies its defconfig. Other BSPs can use
+# their own kernel provider without acquiring a dependency on our machines.
+COMPATIBLE_MACHINE = "${@'.*' if d.getVar('TGBS_MACHINE_DEFCONFIG') else '^$'}"
 
 KERNEL_CONFIG_FRAGMENTS = " \
     ${WORKDIR}/fragments/tgbs.cfg \

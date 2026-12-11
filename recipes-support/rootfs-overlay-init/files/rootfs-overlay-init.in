@@ -1,0 +1,114 @@
+#!/bin/sh
+# SPDX-License-Identifier: MIT
+# Run as PID 1 before the real init. No TGBS-specific setup belongs here.
+set -eu
+PATH=/sbin:/bin:/usr/sbin:/usr/bin
+export PATH
+umask 077
+
+STORE='@STORE@'
+RUNTIME='@RUNTIME@'
+STORAGE='@STORAGE@'
+DEVICE='@DEVICE@'
+FSTYPE='@FSTYPE@'
+SIZE='@SIZE@'
+ID_CHECK='@ID_CHECK@'
+ID_FILE='@ID_FILE@'
+INIT='@INIT@'
+
+fatal() {
+    echo "rootfs-overlay-init: ERROR - $*" >&2
+    exit 1
+}
+
+[ "$$" -eq 1 ] || fatal "must run as PID 1"
+# An initramfs can contain static device nodes without a mounted /dev.
+# Ensure there is a mount to move later even if /dev/console already exists.
+mountpoint -q /dev || mount -n -t devtmpfs devtmpfs /dev
+exec </dev/console >/dev/console 2>&1
+trap 'echo "rootfs-overlay-init: initialization failed; refusing to start init" >&2' 0
+
+mount --make-rprivate /
+mount -n -t proc proc /proc
+mount -n -t sysfs sysfs /sys
+mount -n -o remount,ro /
+
+# The image creates this mountpoint; never fall back to writing into the base.
+[ -d "$STORE" ] || fatal "missing overlay store mountpoint: $STORE"
+case "$STORAGE" in
+    tmpfs)
+        options=mode=0700,nosuid,nodev
+        [ -z "$SIZE" ] || options="$options,size=$SIZE"
+        mount -n -t tmpfs -o "$options" tmpfs "$STORE"
+        ;;
+    persistent)
+        for argument in $(cat /proc/cmdline); do
+            case "$argument" in
+                overlay.state=*|tgbs.state=*) DEVICE=${argument#*=} ;;
+            esac
+        done
+        # Never format or erase an existing store automatically.
+        mount -n -t "$FSTYPE" -o nosuid,nodev "$DEVICE" "$STORE"
+        ;;
+    *) fatal "unknown storage mode: $STORAGE" ;;
+esac
+chmod 0700 "$STORE"
+
+if [ "$ID_CHECK" = 1 ]; then
+    image_id=$(cat "$ID_FILE")
+    [ "${#image_id}" -eq 64 ] || fatal "invalid base identity"
+    case "$image_id" in *[!0-9a-f]*) fatal "invalid base identity" ;; esac
+    if [ -e "$STORE/rootfs-id" ]; then
+        [ ! -L "$STORE/rootfs-id" ] || fatal "store identity must not be a symlink"
+        [ "$(cat "$STORE/rootfs-id")" = "$image_id" ] ||
+            fatal "persistent overlays belong to another rootfs image"
+    else
+        [ ! -e "$STORE/overlays" ] || fatal "cannot adopt uppers without a base identity"
+        [ ! -L "$STORE/rootfs-id.tmp" ] || fatal "invalid temporary identity"
+        printf '%s\n' "$image_id" > "$STORE/rootfs-id.tmp"
+        sync
+        mv "$STORE/rootfs-id.tmp" "$STORE/rootfs-id"
+        sync
+    fi
+fi
+mkdir -p "$STORE/overlays/system/upper" "$STORE/overlays/system/work"
+
+mount -n -t tmpfs -o mode=0700,nosuid,nodev tmpfs /run
+mkdir /run/base /run/merged
+mount -n --bind / /run/base
+mount -n -t overlay \
+    -o "lowerdir=/run/base,upperdir=$STORE/overlays/system/upper,workdir=$STORE/overlays/system/work" \
+    overlay /run/merged
+
+mount -n -t tmpfs -o mode=0755,nosuid,nodev,strictatime tmpfs /run/merged/run
+mkdir -p "/run/merged$RUNTIME/base" "/run/merged$STORE"
+# Keep the path to the read-only base traversable; the store stays private.
+parent=$RUNTIME
+while [ "$parent" != /run ]; do
+    chmod 0755 "/run/merged$parent"
+    parent=${parent%/*}
+done
+mount -n --move /run/base "/run/merged$RUNTIME/base"
+mount -n --move "$STORE" "/run/merged$STORE"
+mount -n --move /dev /run/merged/dev
+mount -n --move /proc /run/merged/proc
+mount -n --move /sys /run/merged/sys
+[ -x "/run/merged$INIT" ] || fatal "missing init executable: $INIT"
+
+# MS_MOVE + chroot also supports an initial initramfs root, for which
+# pivot_root is unavailable. The base is deliberately retained for consumers.
+cd /run/merged
+mount -n --move /run/merged /
+echo "rootfs-overlay-init: $STORAGE system overlay ready; static base at $RUNTIME/base"
+
+# SysV must treat the live overlay as writable and must not fsck its base.
+# Apply changes only inside the new root; other init systems may omit these files.
+exec chroot . /bin/sh -c '
+    if [ -f /etc/fstab ]; then
+        sed -i "/^[^#[:space:]][^[:space:]]*[[:space:]][[:space:]]*\\/[[:space:]]/c\\overlay / overlay rw 0 0" /etc/fstab
+    fi
+    if [ -f /etc/default/rcS ]; then
+        sed -i "s/^ROOTFS_READ_ONLY=yes$/ROOTFS_READ_ONLY=no/" /etc/default/rcS
+    fi
+    exec "$@"
+' rootfs-overlay-init "$INIT" "$@"

@@ -1,5 +1,5 @@
 /* SPDX-License-Identifier: MIT
- * Persistent domain storage and private root mounts over the immutable image.
+ * Reusable or instance-local domain storage over the immutable image.
  */
 #define _GNU_SOURCE
 #include "internal.h"
@@ -137,19 +137,21 @@ int rootfs_plan_prepare(const char *name, int ephemeral, struct rootfs_plan *pla
 	}
 
 	/* A missing data mount would otherwise create uppers in the host overlay. */
-	if (filesystem.f_type != EXT4_SUPER_MAGIC || (attributes.f_flag & ST_RDONLY)) {
+	long expected_type = ROOTFS_STORE_PERSISTENT ? EXT4_SUPER_MAGIC : TMPFS_MAGIC;
+	if (filesystem.f_type != expected_type || (attributes.f_flag & ST_RDONLY)) {
 		errno = ENODEV;
 		goto out;
 	}
 
-	if (read_identity_at(plan->lower_fd, "etc/tgbs-rootfs-id", base_id) != 0 ||
-		read_identity_at(store, "rootfs-id", store_id) != 0) {
-		goto out;
-	}
-
-	if (strcmp(base_id, store_id) != 0) {
-		errno = ESTALE;
-		goto out;
+	if (ROOTFS_ID_CHECK) {
+		if (read_identity_at(plan->lower_fd, ROOTFS_ID_FILE, base_id) != 0 ||
+			read_identity_at(store, "rootfs-id", store_id) != 0) {
+			goto out;
+		}
+		if (strcmp(base_id, store_id) != 0) {
+			errno = ESTALE;
+			goto out;
+		}
 	}
 
 	overlays = open_directory_at(store, "overlays");

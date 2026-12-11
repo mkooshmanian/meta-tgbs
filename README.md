@@ -2,7 +2,12 @@
 
 Reusable Yocto/OpenEmbedded integration layer for TGBS.
 
-## Machines
+## Layers and machines
+
+The repository root is the reusable `meta-tgbs` layer. The optional
+`meta-bsp` layer is supplied alongside it by the demo repository;
+it is not part of this layer's Git repository. The core depends only on OE-Core; the reference
+BSP depends on the core, never the reverse. Enable both for these machines:
 
 * `qemuarm32`: QEMU ARM `virt` with PL011 and built-in VirtIO devices.
 * `zybo-z7`: Digilent Zybo Z7 (Zynq-7000), using the upstream
@@ -11,7 +16,7 @@ Reusable Yocto/OpenEmbedded integration layer for TGBS.
 Both kernel configurations start from a machine-specific minimal defconfig;
 common TGBS, PREEMPT_RT and optional debug fragments are merged afterward, then
 `olddefconfig` fills unspecified symbols from their Kconfig defaults.
-Machine defconfigs live in `recipes-kernel/linux/files/machines/`, while
+Machine defconfigs live in `recipes-kernel/linux/files/machines/` in that BSP, while
 reusable feature fragments live in `recipes-kernel/linux/files/fragments/`.
 Programmable-logic IP for the Zybo Z7 should be enabled in a separate kernel
 fragment and described by a matching device-tree overlay.
@@ -20,8 +25,10 @@ fragment and described by a matching device-tree overlay.
 
 ### Shared static root filesystem
 
-The demo image inherits `tgbs-rootfs`, enabling `read-only-rootfs` and generating
-`/etc/tgbs-rootfs-id` from the base's file contents and metadata. Both targets
+The demo image inherits the generic `rootfs-overlay` class, enabling
+`read-only-rootfs` and installing `rootfs-overlay-init`. The demo distro
+selects persistent storage and generates `/etc/rootfs-base-id` from the
+base's file contents and metadata. Both targets
 use a WIC disk: QEMU has a root partition and an ext4 overlay partition, while
 Zybo also has a boot partition. The overlay partition is labelled
 `tgbs-state`; `TGBS_STATE_SIZE` controls its initial size in MiB (default: 16
@@ -31,20 +38,21 @@ The generated WIC therefore only needs a small empty store. Flashing it with
 another tool leaves that initial size until the partition and filesystem are
 expanded separately. QEMU keeps its allocated capacity between launches.
 
-Boot uses `init=/sbin/tgbs-preinit`. Before the real init, the pre-init mounts
+Boot uses `init=/sbin/rootfs-overlay-init`. Before the real init, the pre-init mounts
 the overlay partition at `/var/lib/tgbs`, creates the system overlay, and
 retains a non-recursive read-only bind of the static image at
-`/run/tgbs/rootfs/base`. A private tmpfs `/run` is installed before init and
-kept by SysV. Neither the shared base nor the data store contains the temporary
-staging mounts after the pivot.
+`/run/system/rootfs/base`. A private tmpfs `/run` is installed before init and
+kept by SysV. The store and base are moved into the final root before
+starting init. The early init uses mount-move and chroot, supporting a disk
+root and an initial initramfs root; it does not depend on TGBS.
 
 The machine configurations select the pre-init in the QEMU kernel command line
 and the Zybo U-Boot extlinux configuration, and set the default overlay partition
-size. These settings are independent of the demo distribution. Images for these
-machines should inherit `tgbs-rootfs` to install the pre-init and identify the base.
+size. Images for these machines should inherit `rootfs-overlay` to install
+the early init. The distro or local.conf selects its storage policy.
 
 ```text
-/run/tgbs/rootfs/base/              read-only shared base
+/run/system/rootfs/base/              read-only shared base
 /var/lib/tgbs/                     writable ext4 data partition
 ├── rootfs-id                      identity of the associated base
 └── overlays/
@@ -79,7 +87,7 @@ Preserve a disk file to reuse its state between QEMU launches. Do not use
 QEMU's snapshot mode to validate persistence across separate launches.
 
 A missing/unmountable data volume stops boot before init. The default device
-is `LABEL=tgbs-state`; `tgbs.state=/dev/...` can override it on the kernel
+is `LABEL=tgbs-state`; `overlay.state=/dev/...` can override it (`tgbs.state=` remains accepted) on the kernel
 command line. No device is formatted at boot. Persistent domain startup refuses
 a missing, non-ext4, read-only or mismatched store rather than writing into the
 host overlay. Do not change a base or an upper directly while its overlay is
@@ -90,20 +98,22 @@ requires an offline reset).
 The pre-init adjusts `/etc/fstab` and `/etc/default/rcS` in the system upper so
 SysV treats its root as writable and does not fsck the overlay. The original
 configuration remains in the static image. Other images using this runtime
-should inherit `tgbs-rootfs`, provide the data partition and select the pre-init.
-This boot flow expects a directly mounted disk root filesystem.
+should inherit `rootfs-overlay`, provide the data partition and select the pre-init.
+For an initial initramfs used as the final root, select the early init with
+`rdinit=/sbin/rootfs-overlay-init` instead of `init=`. Merely configuring
+`INITRAMFS_IMAGE` does not mean that it is the final root.
 
 #### Base identity and image updates
 
-The `tgbs-rootfs` image class runs `tgbs_rootfs_id` during rootfs
-post-processing. This function writes a SHA-256 identifier to
-`/etc/tgbs-rootfs-id`, using the base's paths, file contents, types, ownership,
+When `ROOTFS_BASE_ID_ENABLED = "1"`, the `rootfs-overlay` image class runs
+`rootfs_base_id` during rootfs post-processing. This function writes a SHA-256 identifier to
+`/etc/rootfs-base-id`, using the base's paths, file contents, types, ownership,
 permissions, symlink targets and device numbers. Modification times and the
 identifier file itself are excluded. This identifies the built base; it is
 separate from the partition UUID and is not an integrity check recalculated
 at boot. Changes made through the system or container uppers do not change it.
 
-At first boot, `tgbs-preinit` records that identifier in
+At first boot, `rootfs-overlay-init` records that identifier in
 `/var/lib/tgbs/rootfs-id` before creating the overlays. This associates all
 system and container uppers on the data partition with one base. On subsequent
 boots, the pre-init compares the stored identifier with the image's identifier
@@ -124,13 +134,70 @@ provides a fresh empty data partition and resets both system and container state
 On a running target, inspect the two identifiers with:
 
 ```sh
-cat /run/tgbs/rootfs/base/etc/tgbs-rootfs-id
+cat /run/system/rootfs/base/etc/rootfs-base-id
 cat /var/lib/tgbs/rootfs-id
 ```
 
-Use the identifier from the shared base: `/etc/tgbs-rootfs-id` in the running
+Use the identifier from the shared base: `/etc/rootfs-base-id` in the running
 system is visible through the system overlay and could have been overwritten
 in its upper.
+
+#### Configuring storage without changing libtgbs
+
+Set integration variables in the distro configuration or `local.conf`, where
+both the package recipes and image class can see them. Setting them only in
+an image recipe does not configure the library recipe.
+
+| Variable | Generic default | Purpose |
+| --- | --- | --- |
+| `ROOTFS_OVERLAY_STORAGE` | `tmpfs` | `tmpfs` or `persistent` system uppers |
+| `ROOTFS_OVERLAY_RUNTIME` | `/run/system/rootfs` | Directory retaining `base/` |
+| `ROOTFS_OVERLAY_STORE` | `/var/lib/overlay` | System upper/work store |
+| `ROOTFS_OVERLAY_DEVICE` | `LABEL=overlay-state` | Device for persistent storage |
+| `ROOTFS_OVERLAY_FSTYPE` | `ext4` | Persistent system store filesystem |
+| `ROOTFS_OVERLAY_SIZE` | empty | Optional tmpfs capacity, e.g. `128M` |
+| `ROOTFS_OVERLAY_NEXT_INIT` | `/sbin/init` | Init to execute after switching root |
+| `ROOTFS_OVERLAY_ID_CHECK` | `1` for persistent, otherwise `0` | Verify system store identity |
+| `ROOTFS_BASE_ID_ENABLED` | follows system identity check | Generate the base fingerprint |
+| `ROOTFS_BASE_ID_FILE` | `/etc/rootfs-base-id` | Fingerprint path in the base |
+| `TGBS_ROOTFS_BASE` | `${ROOTFS_OVERLAY_RUNTIME}/base` | Immutable container base |
+| `TGBS_ROOTFS_STORE` | `${ROOTFS_OVERLAY_STORE}` | Reusable container upper/work store |
+| `TGBS_ROOTFS_STORAGE` | `${ROOTFS_OVERLAY_STORAGE}` | Expected store: tmpfs or persistent ext4 |
+| `TGBS_ROOTFS_ID_CHECK` | `1` for persistent, otherwise `0` | Verify container store identity |
+
+For example, the other image's volatile policy can be selected with:
+
+```bitbake
+ROOTFS_OVERLAY_STORAGE = "tmpfs"
+ROOTFS_OVERLAY_STORE = "/var/lib/overlay"
+ROOTFS_OVERLAY_SIZE = "128M"
+```
+
+The library header and early-init script are generated from these settings.
+The library requires the declared mounts but does not install or depend on a
+specific early-init implementation. The image class installs the generic early
+init; `tgbs-runtime-init` only prepares cgroups and channels. `tgbs-rootfs`
+remains a compatibility alias for images that used that class previously.
+
+Without `--ephemeral`, a named container reuses its upper between instances:
+with tmpfs this lasts until reboot; with persistent ext4 it survives reboot.
+`--ephemeral` creates an instance-private upper, including after reset, and
+leaves any reusable upper untouched. In a fully volatile profile no fingerprint
+is generated or required by default, provided the base stays immutable during
+the boot. Persistent profiles keep identity checks enabled by default.
+
+System and container storage can be configured independently. The generic early
+init mounts and initializes the **system** store only. If a distinct container
+store is selected, the image must supply that mounted store and, when identity
+checking is enabled, its `rootfs-id` marker before domains start. A persistent
+container store requires `ROOTFS_BASE_ID_ENABLED = "1"` even when the system
+upper is volatile. Missing or incorrect mounts fail instead of silently writing
+into the host overlay.
+
+The new `/etc/rootfs-base-id` filename and early-init executable are part of a
+new base image. Existing persistent stores still require an explicit offline
+migration or reset when that image's fingerprint changes. No stored data is
+automatically deleted or adopted.
 
 #### Checking persistence
 
@@ -152,7 +219,7 @@ exit
 Starting `self` again restores `container-test`. Rebooting restores both files
 in their respective roots. The host can inspect the container's stored file at
 `/var/lib/tgbs/overlays/containers/self/upper/home/root/container-test`;
-`/run/tgbs/rootfs/base/home/root/host-test` remains absent. For a temporary
+`/run/system/rootfs/base/home/root/host-test` remains absent. For a temporary
 domain, add `--ephemeral` to a `tgbsctl run` command; it starts from the base
 and discards its changes at exit without resetting the persistent upper.
 
@@ -377,7 +444,7 @@ under `/run` are allowed.
 
 `run` uses `clone3(CLONE_INTO_CGROUP)` to create the command directly in its
 configured TGBS cgroup and as PID 1 in new PID, mount, UTS, IPC, and cgroup
-namespaces. The static image at `/run/tgbs/rootfs/base` is the lower layer of
+namespaces. The static image at `/run/system/rootfs/base` is the lower layer of
 an overlayfs whose writable upper is persistent by default. Startup fails if
 the base is unavailable or writable. Applications see
 a writable root; writes outside explicitly shared bind paths stay in

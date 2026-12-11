@@ -3,22 +3,44 @@ DESCRIPTION = "Native C API for container lifecycle, TGBS resource control, obse
 LICENSE = "MIT"
 LIC_FILES_CHKSUM = "file://${COMMON_LICENSE_DIR}/MIT;md5=0835ade698e0bcf8506ecda2f7b4f302"
 
+inherit tgbs-rootfs-config
+
 SRC_URI = " \
-    file://domain.h file://channel.h file://internal.h \
-    file://cgroup.c file://control.c file://observe.c \
-    file://run.c file://exec.c file://rootfs.c file://bind.c file://channel.c \
-    file://cpu-runtime.c file://cpu-runtime.h \
-    file://domain-contract.c file://domain-contract.h \
-    file://domain-control.c file://domain-control.h \
-    file://channel-contract.c file://channel-contract.h \
-    file://queuing-format.h file://sampling-format.h \
-    file://exports.map file://tgbs.pc \
+    file://domain.h;subdir=sources file://channel.h;subdir=sources file://internal.h;subdir=sources \
+    file://rootfs-config.h.in;subdir=sources \
+    file://cgroup.c;subdir=sources file://control.c;subdir=sources file://observe.c;subdir=sources \
+    file://run.c;subdir=sources file://exec.c;subdir=sources file://rootfs.c;subdir=sources file://bind.c;subdir=sources file://channel.c;subdir=sources \
+    file://cpu-runtime.c;subdir=sources file://cpu-runtime.h;subdir=sources \
+    file://domain-contract.c;subdir=sources file://domain-contract.h;subdir=sources \
+    file://domain-control.c;subdir=sources file://domain-control.h;subdir=sources \
+    file://channel-contract.c;subdir=sources file://channel-contract.h;subdir=sources \
+    file://queuing-format.h;subdir=sources file://sampling-format.h;subdir=sources \
+    file://exports.map;subdir=sources file://tgbs.pc;subdir=sources \
 "
-S = "${WORKDIR}"
+# Keep unpacked/generated sources outside the fakeroot-tracked WORKDIR root.
+S = "${WORKDIR}/sources"
 
 CFLAGS:append = " -Wall -Wextra"
 DEBIAN_NOAUTONAME:${PN} = "1"
 RDEPENDS:${PN} += "tgbs-runtime-init"
+
+python do_configure() {
+    import os
+    source = os.path.join(d.getVar("S"), "rootfs-config.h.in")
+    with open(source) as stream:
+        text = stream.read()
+    values = {
+        "BASE": d.getVar("TGBS_ROOTFS_BASE"),
+        "STORE": d.getVar("TGBS_ROOTFS_STORE"),
+        "PERSISTENT": "1" if d.getVar("TGBS_ROOTFS_STORAGE") == "persistent" else "0",
+        "ID_CHECK": d.getVar("TGBS_ROOTFS_ID_CHECK"),
+        "ID_FILE": d.getVar("ROOTFS_BASE_ID_FILE").lstrip("/"),
+    }
+    for name, value in values.items():
+        text = text.replace("@%s@" % name, value)
+    with open(os.path.join(d.getVar("S"), "rootfs-config.h"), "w") as stream:
+        stream.write(text)
+}
 
 do_compile() {
     ${CC} ${CFLAGS} -fPIC -shared ${LDFLAGS} \
