@@ -527,13 +527,13 @@ static int cleanup_metadata(const char *name)
 	};
 
 	for (size_t i = 0; i < sizeof(files) / sizeof(files[0]); i++) {
-		snprintf(path, sizeof(path), "%s/%s/%s", RUN_ROOT, name, files[i]);
+		snprintf(path, sizeof(path), "%s/%s/%s", DOMAIN_ROOT, name, files[i]);
 		if (unlink(path) != 0 && errno != ENOENT) {
 			return -1;
 		}
 	}
 
-	snprintf(path, sizeof(path), "%s/%s", RUN_ROOT, name);
+	snprintf(path, sizeof(path), "%s/%s", DOMAIN_ROOT, name);
 	return rmdir(path);
 }
 
@@ -542,8 +542,8 @@ static int write_meta(const char *name, pid_t pid, unsigned long long starttime)
 	char temporary[PATH_MAX], final[PATH_MAX], text[128];
 	int fd, result, saved;
 
-	snprintf(temporary, sizeof(temporary), "%s/%s/main.pid.tmp", RUN_ROOT, name);
-	snprintf(final, sizeof(final), "%s/%s/main.pid", RUN_ROOT, name);
+	snprintf(temporary, sizeof(temporary), "%s/%s/main.pid.tmp", DOMAIN_ROOT, name);
+	snprintf(final, sizeof(final), "%s/%s/main.pid", DOMAIN_ROOT, name);
 	snprintf(text, sizeof(text), "%d %llu", (int)pid, starttime);
 	fd = open(temporary, O_WRONLY | O_CREAT | O_EXCL | O_CLOEXEC | O_NOFOLLOW, 0600);
 	if (fd < 0) {
@@ -584,7 +584,7 @@ static int remove_main_meta(const char *name)
 	const char *files[] = { "main.pid", "main.pid.tmp" };
 
 	for (size_t i = 0; i < sizeof(files) / sizeof(files[0]); i++) {
-		if (domain_path(RUN_ROOT, name, files[i], path) != 0 ||
+		if (domain_path(DOMAIN_ROOT, name, files[i], path) != 0 ||
 		    (unlink(path) != 0 && errno != ENOENT))
 			return -1;
 	}
@@ -843,10 +843,11 @@ int tgbs_domain_run(const tgbs_domain_spec_t *spec, tgbs_exit_status_t *status)
 	}
 	if (verify_cgroup_env() != 0 || rootfs_plan_prepare(spec->name, spec->ephemeral, &rootfs) != 0)
 		goto fail;
-	if (domain_path(RUN_ROOT, spec->name, "", path) != 0 || mkdir(path, 0755) != 0)
+	if (mkdir_if_missing(DOMAIN_ROOT, 0755) != 0 ||
+	    domain_path(DOMAIN_ROOT, spec->name, "", path) != 0 || mkdir(path, 0755) != 0)
 		goto fail;
 	own_metadata = 1;
-	if (domain_path(RUN_ROOT, spec->name, "control.lock", path) != 0)
+	if (domain_path(DOMAIN_ROOT, spec->name, "control.lock", path) != 0)
 		goto fail;
 	operation_fd = open(path, O_RDWR | O_CREAT | O_EXCL | O_CLOEXEC | O_NOFOLLOW, 0600);
 	if (operation_fd < 0 || flock(operation_fd, LOCK_EX) != 0)

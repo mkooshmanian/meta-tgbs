@@ -225,6 +225,13 @@ and discards its changes at exit without resetting the persistent upper.
 
 ### Domain startup
 
+The host stores each domain's metadata and control socket under
+`/run/tgbs/domains/NAME`. The `domains/` directory remains in place as domains
+come and go. Channel data lives separately under `/run/tgbs/channels`.
+When upgrading an older runtime in place, stop the running domains before
+replacing the tools. Relaunching the domains creates their metadata at the
+new location.
+
 The kernel enables `CONFIG_ROOT_TG_BANDWIDTH_SERVER`. During early init, the
 root server is configured with a 100 ms period (`cpu.period_us=100000`) and
 reclaim enabled (`cpu.reclaim=1`). Its per-CPU runtime is calculated by the
@@ -252,7 +259,7 @@ tgbsctl attach worker
 ```
 
 Before starting the entrypoint, libtgbs saves the initial resource contract in
-`/run/tgbs/NAME/contract`. This applies to `tgbs-launcher`, `tgbsctl run`, and
+`/run/tgbs/domains/NAME/contract`. This applies to `tgbs-launcher`, `tgbsctl run`, and
 direct `tgbs_domain_run()` callers. The file is published atomically with mode
 `0444`, after resource configuration succeeds and before named controls become
 available. Failure to capture or publish the contract fails domain startup.
@@ -303,7 +310,7 @@ original `tgbs_domain_run()` supervisor to remain alive. This works with direct
 library callers, `tgbsctl run`, and detached `tgbs-launcher` workers.
 
 Before stopping processes, the supervisor captures the complete current resource
-contract in `/run/tgbs/NAME/contract.saved`, using the same format and mode `0444`
+contract in `/run/tgbs/domains/NAME/contract.saved`, using the same format and mode `0444`
 as the initial contract. The initial `contract` is never rewritten. Snapshot
 publication or contract-read failures leave a running instance untouched. Once
 the selected contract has been read, the supervisor stops every process,
@@ -338,8 +345,8 @@ the domain and clean it up. Failed retries never overwrite `contract.saved`.
 After a successful recovery, the next reset captures the then-current contract.
 `set`, `pause`, `resume`, and `attach` cannot run an instance in `reset_failed`.
 
-Named reset and kill requests use a private `control.sock` handled by the
-existing supervisor. `control.lock` serializes lifecycle changes with resource
+Named reset and kill requests use the private `/run/tgbs/domains/NAME/control.sock`
+handled by the existing supervisor. `control.lock` serializes lifecycle changes with resource
 setters; operations competing for this lock return `EBUSY`. Generation checks
 reject queued reset requests targeting an instance already replaced by another
 reset. A `state` marker records the supervisor PID/start time, lifecycle state,

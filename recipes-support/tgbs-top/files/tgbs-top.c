@@ -3,7 +3,7 @@
  *
  * tgbs-top - a deliberately small top(1)-like monitor for TGBS.
  *
- * /run/tgbs selects cgroups owned by tgbsctl.  The cgroup v2 hierarchy and
+ * The domain metadata selects cgroups owned by tgbsctl.  The cgroup v2 hierarchy and
  * /proc provide all measurements; the monitor never changes scheduler state.
  */
 
@@ -100,7 +100,7 @@ static struct termios saved_termios;
 static bool termios_saved;
 static bool use_color = true;
 static const char *cgroup_root = "/sys/fs/cgroup";
-static const char *run_root = "/run/tgbs";
+static const char *run_root;
 
 static void restore_terminal(void)
 {

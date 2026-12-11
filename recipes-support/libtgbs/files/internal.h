@@ -2,8 +2,8 @@
  * Private runtime declarations; never installed as public headers.
  *
  * cgroupfs under CG_ROOT is the source of truth for current resource and task
- * state. RUN_ROOT holds volatile domain ownership markers, initial domain
- * resource contracts, reset recovery state and immutable channel contracts.
+ * state. DOMAIN_ROOT holds volatile ownership markers, resource contracts,
+ * lifecycle state and control sockets. Channels have a separate runtime tree.
  * A main.pid marker records information the kernel cannot rebuild:
  * the forked leader PID plus its /proc
  * starttime, used to verify the main process identity across PID reuse.
@@ -29,6 +29,8 @@
 #ifndef RUN_ROOT
 #define RUN_ROOT "/run/tgbs"
 #endif
+
+#define DOMAIN_ROOT RUN_ROOT "/domains"
 
 /* Image integration supplies the immutable base and the configured store. */
 #include "rootfs-config.h"

@@ -42,7 +42,7 @@ static int require_domain(const char *name)
 	}
 
 	/* Avoid mutating an unrelated cgroup that happens to have the same name. */
-	snprintf(path, sizeof(path), "%s/%s", RUN_ROOT, name);
+	snprintf(path, sizeof(path), "%s/%s", DOMAIN_ROOT, name);
 	if (stat(path, &st) != 0) {
 		return -1;
 	}
@@ -54,7 +54,7 @@ static int require_domain(const char *name)
 
 	/* Do not race run while it is configuring the cgroup and publishing
 	 * its main-process marker. */
-	snprintf(path, sizeof(path), "%s/%s/main.pid", RUN_ROOT, name);
+	snprintf(path, sizeof(path), "%s/%s/main.pid", DOMAIN_ROOT, name);
 	if (stat(path, &st) != 0) {
 		if (errno == ENOENT) {
 			errno = EAGAIN;

@@ -21,7 +21,7 @@ int domain_operation_lock(const char *name)
 		errno = EINVAL;
 		return -1;
 	}
-	if (domain_path(RUN_ROOT, name, "control.lock", path) != 0)
+	if (domain_path(DOMAIN_ROOT, name, "control.lock", path) != 0)
 		return -1;
 	fd = open(path, O_RDWR | O_CLOEXEC | O_NOFOLLOW);
 	if (fd < 0)
@@ -45,7 +45,7 @@ static int socket_address(const char *name, struct sockaddr_un *address)
 		errno = EINVAL;
 		return -1;
 	}
-	if (domain_path(RUN_ROOT, name, "", path) != 0)
+	if (domain_path(DOMAIN_ROOT, name, "", path) != 0)
 		return -1;
 	directory = open(path, O_RDONLY | O_DIRECTORY | O_CLOEXEC | O_NOFOLLOW);
 	if (directory < 0)
@@ -192,8 +192,8 @@ int domain_run_state_write(const char *name, tgbs_domain_state_t state, int erro
 	int fd, saved, length;
 	ssize_t written;
 
-	if (domain_path(RUN_ROOT, name, "state", path) != 0 ||
-	    domain_path(RUN_ROOT, name, "state.tmp", temporary) != 0 ||
+	if (domain_path(DOMAIN_ROOT, name, "state", path) != 0 ||
+	    domain_path(DOMAIN_ROOT, name, "state.tmp", temporary) != 0 ||
 	    read_starttime(getpid(), &starttime) != 0)
 		return -1;
 	length = snprintf(text, sizeof(text), "1 %ld %llu %u %d %llu\n",

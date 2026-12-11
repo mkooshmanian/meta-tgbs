@@ -176,7 +176,7 @@ static int read_contract(const char *name, const char *filename, struct domain_c
 		errno = EINVAL;
 		return -1;
 	}
-	if (domain_path(RUN_ROOT, name, filename, path) != 0)
+	if (domain_path(DOMAIN_ROOT, name, filename, path) != 0)
 		return -1;
 	fd = open(path, O_RDONLY | O_CLOEXEC | O_NOFOLLOW | O_NONBLOCK);
 	if (fd < 0)
@@ -299,8 +299,8 @@ static int write_contract(const char *name, const char *filename, const char *te
 		return -1;
 	format_limit(contract->memory_max, memory_max);
 	format_limit(contract->pids_max, pids_max);
-	if (domain_path(RUN_ROOT, name, tempname, temporary) != 0 ||
-	    domain_path(RUN_ROOT, name, filename, final) != 0)
+	if (domain_path(DOMAIN_ROOT, name, tempname, temporary) != 0 ||
+	    domain_path(DOMAIN_ROOT, name, filename, final) != 0)
 		return -1;
 	fd = open(temporary, O_WRONLY | O_CREAT | O_EXCL | O_CLOEXEC | O_NOFOLLOW, 0600);
 	if (fd < 0)
@@ -362,7 +362,7 @@ int domain_contract_save(const char *name, const struct domain_contract *contrac
 	int saved = errno;
 	char temporary[PATH_MAX];
 
-	if (result != 0 && domain_path(RUN_ROOT, name, "contract.saved.tmp", temporary) == 0)
+	if (result != 0 && domain_path(DOMAIN_ROOT, name, "contract.saved.tmp", temporary) == 0)
 		unlink(temporary);
 	errno = saved;
 	return result;

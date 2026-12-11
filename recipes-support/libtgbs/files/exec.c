@@ -129,7 +129,7 @@ int tgbs_domain_exec(const char *name, const tgbs_exec_spec_t *spec, tgbs_exit_s
 	}
 
 	/* Pin and verify the recorded leader before using its namespaces. */
-	if (read_main_meta(RUN_ROOT, name, &leader, &recorded_start) != 0) {
+	if (read_main_meta(DOMAIN_ROOT, name, &leader, &recorded_start) != 0) {
 		return -1;
 	}
 

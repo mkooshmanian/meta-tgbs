@@ -63,7 +63,7 @@ typedef struct {
  * exec failure returns -1, distinct from the command exiting with code 127.
  * On error status is still initialized; cleanup_errno reports failed cleanup.
  * Before starting the child, saves the initial resource contract read-only in
- * /run/tgbs/NAME/contract. Resource setters never update that initial contract;
+ * /run/tgbs/domains/NAME/contract. Resource setters never update that initial contract;
  * normal domain cleanup removes it along with the runtime markers.
  * Resets replace the child without returning from run. A failed reset keeps
  * the supervisor alive for retry or kill; status describes the final instance.
@@ -184,7 +184,8 @@ typedef struct {
 int tgbs_domain_inspect(const char *name, tgbs_domain_info_t **info);
 void tgbs_domain_info_free(tgbs_domain_info_t *info);
 int tgbs_domain_list(tgbs_domain_info_t ***domains, size_t *count);
-/* Read-only listing with alternate roots, used by tgbs-top. NULL selects
+/* Read-only listing with alternate roots, used by tgbs-top. run_root points
+ * directly to the directory containing the domain entries. NULL selects
  * the standard path for either root. Paths are borrowed until return. */
 int tgbs_domain_list_at(const char *cgroup_root, const char *run_root,
                         tgbs_domain_info_t ***domains, size_t *count);

@@ -528,7 +528,7 @@ int tgbs_domain_list_at(
 	}
 
 	if (run_root == NULL) {
-		run_root = RUN_ROOT;
+		run_root = DOMAIN_ROOT;
 	}
 
 	if (cgroup_root[0] != '/' || run_root[0] != '/' || strlen(cgroup_root) >= PATH_MAX - 512 ||
@@ -594,10 +594,10 @@ fail:
 
 int tgbs_domain_inspect(const char *name, tgbs_domain_info_t **info)
 {
-	return inspect_domain(CG_ROOT, RUN_ROOT, name, info);
+	return inspect_domain(CG_ROOT, DOMAIN_ROOT, name, info);
 }
 
 int tgbs_domain_list(tgbs_domain_info_t ***domains, size_t *count)
 {
-	return tgbs_domain_list_at(CG_ROOT, RUN_ROOT, domains, count);
+	return tgbs_domain_list_at(CG_ROOT, DOMAIN_ROOT, domains, count);
 }
