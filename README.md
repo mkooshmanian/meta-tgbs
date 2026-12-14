@@ -482,7 +482,8 @@ cleans up the domain, including attached shells.
 `/run/tgbs/control.sock`. The runner checks that the caller belongs to the
 domain it manages, then freezes the entire domain, including the requesting
 process. The caller continues after the host or another privileged domain
-runs `tgbsctl resume NAME`. The C equivalent is `tgbs_domain_pause_self()`.
+runs `tgbsctl resume NAME`. In C, use `tgbs_domain_pause(NULL, TGBS_DOMAIN_SELF)`
+for a self-pause or `tgbs_domain_pause(name, 0)` to pause a named domain.
 
 `run --bind SOURCE:DESTINATION[:ro|rw]` shares an existing host file or directory
 with the container. Both paths must be absolute; missing parent directories

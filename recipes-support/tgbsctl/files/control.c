@@ -23,8 +23,8 @@ int cmd_kill(const char *name)
 int cmd_freeze(const char *name, int freeze)
 {
     if (freeze && !strcmp(name, "--self"))
-        return tgbs_domain_pause_self() ? cli_error("pause own domain") : 0;
-    int rc = freeze ? tgbs_domain_pause(name) : tgbs_domain_resume(name);
+        return tgbs_domain_pause(NULL, TGBS_DOMAIN_SELF) ? cli_error("pause own domain") : 0;
+    int rc = freeze ? tgbs_domain_pause(name, 0) : tgbs_domain_resume(name);
     if (rc) return cli_error(freeze ? "pause domain" : "resume domain");
     printf("tgbsctl: %s %s\n", freeze ? "paused" : "resumed", name);
     return 0;

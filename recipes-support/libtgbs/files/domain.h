@@ -113,10 +113,10 @@ enum {
  * ephemeral storage and private volatile mounts are recreated.
  * Resource operations concurrent with reset return EBUSY. */
 int tgbs_domain_reset(const char *name, unsigned int flags);
-int tgbs_domain_pause(const char *name);
-/* Pause the calling domain. On success the caller can continue after an
- * external controller resumes the domain. */
-int tgbs_domain_pause_self(void);
+/* Pause a named domain with flags set to 0. Pass NULL as name with
+ * TGBS_DOMAIN_SELF to pause the calling domain until an external controller
+ * resumes it. */
+int tgbs_domain_pause(const char *name, unsigned int flags);
 int tgbs_domain_resume(const char *name);
 int tgbs_domain_set_runtime(const char *name, uint64_t runtime_us);
 /* One value per possible CPU, including offline CPUs, in ascending ID order.

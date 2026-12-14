@@ -513,14 +513,15 @@ static int resource_command(const char *name, unsigned int operation,
 	return control_finish(lock, domain_resource_apply(name, operation, data, size));
 }
 
-int tgbs_domain_pause(const char *name)
+int tgbs_domain_pause(const char *name, unsigned int flags)
 {
+	if (flags == TGBS_DOMAIN_SELF && name == NULL)
+		return request_self(DOMAIN_PAUSE, 0);
+	if (flags || !valid_domain_name(name)) {
+		errno = EINVAL;
+		return -1;
+	}
 	return resource_command(name, DOMAIN_PAUSE, NULL, 0);
-}
-
-int tgbs_domain_pause_self(void)
-{
-	return request_self(DOMAIN_PAUSE, 0);
 }
 
 int tgbs_domain_resume(const char *name)
