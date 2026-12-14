@@ -31,7 +31,7 @@ void usage(const char *prog)
 		"  %s attach NAME\n"
 		"  %s list\n"
 		"  %s inspect NAME\n"
-		"  %s kill NAME|--self\n"
+		"  %s kill NAME\n"
 		"  %s reset {NAME [--keep] | --self [--keep] | --host}\n"
 		"  %s pause NAME|--self\n"
 		"  %s resume NAME\n"
@@ -76,7 +76,7 @@ void usage(const char *prog)
 		"           Exiting this shell leaves the main process running.\n"
 		"  inspect  Show the state, temporal contract, and processes for NAME.\n"
 		"  kill     Kill every process in NAME. The domain runner then cleans up.\n"
-		"           --self kills only the calling container, including attached shells.\n"
+		"           Run this command from the host.\n"
 		"  reset    Restart NAME's entrypoint with its initial resource contract.\n"
 		"           --keep uses the current contract, saved before stopping processes.\n"
 		"           --self restarts the calling domain.\n"
@@ -127,8 +127,8 @@ static int dispatch(int argc, char **argv)
 		return cmd_inspect(argv[2]);
 	}
 	if (strcmp(argv[1], "kill") == 0) {
-		if (argc != 3) {
-			fprintf(stderr, "tgbsctl: ERROR - kill requires exactly one NAME or --self\n");
+		if (argc != 3 || strcmp(argv[2], "--self") == 0) {
+			fprintf(stderr, "tgbsctl: ERROR - kill requires exactly one NAME\n");
 			usage(argv[0]);
 			return 2;
 		}

@@ -900,9 +900,12 @@ static int request_error(const struct domain_request *request, size_t size,
 				return EINVAL;
 			return peer->own_domain && peer->role == DOMAIN_PEER_PRIVILEGED ? 0 : EPERM;
 		}
-	} else if ((request->operation == DOMAIN_KILL && size) ||
-		   (flags && (flags != TGBS_DOMAIN_SELF ||
-			      (request->operation != DOMAIN_KILL && request->operation != DOMAIN_PAUSE)))) {
+	} else if (request->operation == DOMAIN_KILL) {
+		if (peer->role != DOMAIN_PEER_HOST)
+			return EPERM;
+		if (flags || size)
+			return EINVAL;
+	} else if (flags && (flags != TGBS_DOMAIN_SELF || request->operation != DOMAIN_PAUSE)) {
 		return EINVAL;
 	}
 	if (flags & TGBS_DOMAIN_SELF) {
@@ -910,8 +913,7 @@ static int request_error(const struct domain_request *request, size_t size,
 			return EINVAL;
 		return peer->own_domain ? 0 : EPERM;
 	}
-	if (!peer->same_uid || peer->role == DOMAIN_PEER_STANDARD ||
-	    (request->operation == DOMAIN_KILL && peer->role != DOMAIN_PEER_HOST))
+	if (!peer->same_uid || peer->role == DOMAIN_PEER_STANDARD)
 		return EPERM;
 	return 0;
 }

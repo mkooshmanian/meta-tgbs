@@ -91,8 +91,8 @@ typedef struct {
 int tgbs_domain_exec(const char *name, const tgbs_exec_spec_t *spec,
                      tgbs_exit_status_t *status);
 
-/* With a live runner, waits for domain cleanup, even in RESET_FAILED.
- * For an orphaned domain, only terminates its processes. */
+/* Host only. With a live runner, waits for domain cleanup, even in
+ * RESET_FAILED. For an orphaned domain, terminates its processes directly. */
 int tgbs_domain_kill(const char *name);
 enum {
     TGBS_DOMAIN_SELF = 1U << 1,
@@ -113,9 +113,6 @@ enum {
  * ephemeral storage and private volatile mounts are recreated.
  * Resource operations concurrent with reset return EBUSY. */
 int tgbs_domain_reset(const char *name, unsigned int flags);
-/* Ask the calling domain's runner to terminate the entire domain and clean
- * up. The requesting process is terminated on success. */
-int tgbs_domain_kill_self(void);
 int tgbs_domain_pause(const char *name);
 /* Pause the calling domain. On success the caller can continue after an
  * external controller resumes the domain. */

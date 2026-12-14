@@ -421,6 +421,10 @@ int tgbs_domain_reset(const char *name, unsigned int flags)
 
 int tgbs_domain_kill(const char *name)
 {
+	if (!valid_domain_name(name)) {
+		errno = EINVAL;
+		return -1;
+	}
 	if (tgbs_is_domain()) {
 		errno = EPERM;
 		return -1;
@@ -436,11 +440,6 @@ int tgbs_domain_kill(const char *name)
 		return -1;
 	int result = kill_domain(name);
 	return lock >= 0 ? control_finish(lock, result) : result;
-}
-
-int tgbs_domain_kill_self(void)
-{
-	return request_self(DOMAIN_KILL, 0);
 }
 
 /* Called with the target's operation lock held, either locally or by its
