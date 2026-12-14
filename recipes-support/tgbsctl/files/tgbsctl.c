@@ -32,8 +32,8 @@ void usage(const char *prog)
 		"  %s list\n"
 		"  %s inspect NAME\n"
 		"  %s kill NAME|--self\n"
-		"  %s reset NAME [--keep]\n"
-		"  %s pause NAME\n"
+		"  %s reset {NAME [--keep] | --self [--keep] | --host}\n"
+		"  %s pause NAME|--self\n"
 		"  %s resume NAME\n"
 		"  %s set NAME runtime-us VALUE_US[,VALUE_US...]\n"
 		"  %s set NAME period VALUE_US\n"
@@ -56,7 +56,8 @@ void usage(const char *prog)
 		"           in a TGBS cgroup named NAME under %s.\n"
 		"           Run options must follow 'run' and precede COMMAND.\n"
 		"           --ephemeral uses a private tmpfs upper instead of the reusable store.\n"
-		"           --privileged delegates domain observation, reset, pause, resume and set.\n"
+		"           --privileged delegates domain observation, reset, pause, resume,\n"
+		"           set, and host reboot.\n"
 		"           --bind shares an existing host file or directory at an absolute container path.\n"
 		"           Binds are writable by default; ro makes the container mount read-only.\n"
 		"           Missing destination paths are created without following symlinks.\n"
@@ -78,8 +79,11 @@ void usage(const char *prog)
 		"           --self kills only the calling container, including attached shells.\n"
 		"  reset    Restart NAME's entrypoint with its initial resource contract.\n"
 		"           --keep uses the current contract, saved before stopping processes.\n"
+		"           --self restarts the calling domain.\n"
+		"           --host requests a system reboot from a privileged domain.\n"
 		"           On startup failure, retain reset_failed for retry or kill.\n"
 		"  pause    Freeze every process in NAME.\n"
+		"           --self freezes the calling domain until another controller resumes it.\n"
 		"  resume   Unfreeze every process in NAME.\n"
 		"  set      Change one value of NAME's temporal contract.\n"
 		"           runtime-us (alias runtime) accepts a default value or a comma-separated\n"
@@ -139,13 +143,25 @@ static int dispatch(int argc, char **argv)
 		return cmd_freeze(argv[2], strcmp(argv[1], "pause") == 0);
 	}
 	if (strcmp(argv[1], "reset") == 0) {
-		if (argc == 3 && strcmp(argv[2], "--keep") != 0)
-			return cmd_reset(argv[2], 0);
-		if (argc == 4 && strcmp(argv[2], "--keep") == 0 && strcmp(argv[3], "--keep") != 0)
-			return cmd_reset(argv[3], 1);
-		if (argc == 4 && strcmp(argv[3], "--keep") == 0 && strcmp(argv[2], "--keep") != 0)
-			return cmd_reset(argv[2], 1);
-		fprintf(stderr, "tgbsctl: ERROR - reset requires NAME and optional --keep\n");
+		const char *target = argc == 3 ? argv[2] : NULL;
+		unsigned int flags = 0;
+
+		if (argc == 4) {
+			flags = TGBS_RESET_KEEP;
+			if (strcmp(argv[2], "--keep") == 0)
+				target = argv[3];
+			else if (strcmp(argv[3], "--keep") == 0)
+				target = argv[2];
+		}
+		if (target && strcmp(target, "--keep") != 0) {
+			if (strcmp(target, "--self") == 0)
+				return cmd_reset(NULL, flags | TGBS_DOMAIN_SELF);
+			if (strcmp(target, "--host") != 0)
+				return cmd_reset(target, flags);
+			if (!flags)
+				return cmd_reset(NULL, TGBS_RESET_HOST);
+		}
+		fprintf(stderr, "tgbsctl: ERROR - use reset {NAME [--keep] | --self [--keep] | --host}\n");
 		usage(argv[0]);
 		return 2;
 	}

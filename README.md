@@ -332,11 +332,10 @@ for authorization.
 `pause`, `resume`, `set` and `reset` run through the target runner's existing
 `control.sock`. The server identifies the caller and checks its launch profile.
 `kill NAME` is reserved for the host, as are creation of domains, `attach`, and
-channel administration. `kill --self` retains its namespace-local behavior.
+channel administration. Both domain profiles can use `kill --self` and
+`pause --self` through their own runner.
 Domain resource changes and lifecycle requests from a privileged domain require
 a live target runner. The host can still control orphaned domains directly.
-Pausing the caller's own domain requires another controller to resume it.
-Resetting its own domain ends the requesting process during the restart.
 
 #### Reset and recovery
 
@@ -346,6 +345,19 @@ From the host, restart a domain's original entrypoint with:
 tgbsctl reset worker
 tgbsctl reset worker --keep
 ```
+
+From a standard or privileged domain, use `tgbsctl reset --self` to restart
+its own entrypoint. Add `--keep` to retain its current resource settings.
+Every container sees its own runner socket at `/run/tgbs/control.sock`. The
+runner checks the caller's cgroup and PID namespace before accepting a
+self-reset request. The requesting process is terminated during the reset.
+
+A privileged domain can also run `tgbsctl reset --host` to request a system
+reboot. Its runner authenticates the calling domain and invokes the host's
+`/sbin/reboot` through the host init's normal shutdown path.
+
+In C, pass `NULL` for the domain name with `TGBS_DOMAIN_SELF` or
+`TGBS_RESET_HOST`. `TGBS_DOMAIN_SELF` can be combined with `TGBS_RESET_KEEP`.
 
 The C API is `tgbs_domain_reset(name, flags)`: pass `0` to restore the initial
 contract, or `TGBS_RESET_KEEP` to use the current contract. Both operations are
@@ -450,24 +462,16 @@ running. The command returns the shell's exit status. A paused domain must be
 resumed before attaching. If the main process exits, the existing runner
 cleans up the domain, including attached shells.
 
-Inside a container, `tgbsctl kill --self` terminates its PID namespace,
-including PID 1, the caller, and attached shells.
-The equivalent C API is `tgbs_domain_kill_self()` in `<tgbs/domain.h>`;
-it returns only on failure, with `-1` and `errno`. Both require `CAP_SYS_BOOT`
-in the PID namespace's owning user namespace (retained for root by the runtime).
-The runner then removes the domain
-and its runtime markers, retaining persistent storage as usual.
+`tgbsctl kill --self` and `tgbsctl pause --self` use the calling domain's
+runner socket at `/run/tgbs/control.sock`. The runner checks that the caller
+belongs to the domain it manages. The C equivalents are
+`tgbs_domain_kill_self()` and `tgbs_domain_pause_self()`.
 
-This operation uses Linux's namespace-local `reboot(POWER_OFF)`, which forcibly
-terminates the namespace rather than powering off the machine. Before calling
-it, the library validates `/proc/self/ns/pid` as a PID namespace handle and
-refuses the initial PID namespace with `EPERM`, using Linux's public
-`PID_NS_INIT_INO` identifier. The runner observes SIGINT (CLI status 130),
-as specified for this namespace operation. There is no target argument, new
-mount, runner request, or fallback to host controls. All of cgroupfs
-remains read-only. Named controls such as `tgbsctl kill OTHER` remain host
-operations. If an application creates nested PID namespaces, only the calling
-namespace and its descendants are terminated.
+`kill --self` terminates the entire domain, including PID 1 and attached
+shells. The runner removes its cgroup and runtime metadata and retains any
+persistent storage. `pause --self` freezes the entire domain, including the
+requesting process. The caller continues after the host or another privileged
+domain runs `tgbsctl resume NAME`.
 
 `run --bind SOURCE:DESTINATION[:ro|rw]` shares an existing host file or directory
 with the container. Both paths must be absolute; missing parent directories

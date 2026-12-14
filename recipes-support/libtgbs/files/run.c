@@ -16,6 +16,7 @@
 #include <linux/mount.h>
 #include <linux/sched.h>
 #include <signal.h>
+#include <spawn.h>
 #include <stdio.h>
 #include <string.h>
 #include <sys/eventfd.h>
@@ -404,6 +405,36 @@ static int setup_domain_identity(const char *name)
 	return 0;
 }
 
+static int clone_readonly_mount(const char *path)
+{
+	struct mount_attr attributes = {
+		.attr_set = MOUNT_ATTR_RDONLY | MOUNT_ATTR_NOSUID | MOUNT_ATTR_NODEV | MOUNT_ATTR_NOEXEC,
+		.propagation = MS_PRIVATE,
+	};
+	int fd = (int)syscall(SYS_open_tree, AT_FDCWD, path, OPEN_TREE_CLONE | OPEN_TREE_CLOEXEC);
+
+	if (fd < 0)
+		return -1;
+	if (syscall(SYS_mount_setattr, fd, "", AT_EMPTY_PATH, &attributes, sizeof(attributes)) != 0) {
+		int saved = errno;
+		close(fd);
+		errno = saved;
+		return -1;
+	}
+	return fd;
+}
+
+static int setup_self_socket(int mount_fd)
+{
+	int placeholder = open(DOMAIN_SELF_SOCKET, O_WRONLY | O_CREAT | O_EXCL | O_CLOEXEC, 0600);
+
+	if (placeholder < 0)
+		return -1;
+	if (close(placeholder) != 0)
+		return -1;
+	return move_mount_to_path(mount_fd, DOMAIN_SELF_SOCKET);
+}
+
 static int setup_container_mounts(const struct channel_mount_plan *plan, struct rootfs_plan *rootfs,
 	const struct bind_mount_plan *binds)
 {
@@ -737,6 +768,7 @@ static int start_instance(const tgbs_domain_spec_t *spec, struct rootfs_plan *ro
 	struct domain_contract initial = { 0 };
 	char path[PATH_MAX];
 	int topology_fd = -1, cgroup_fd = -1, startup_fd = -1, management_fd = -1;
+	int self_socket_fd = -1;
 	int error_pipe[2] = { -1, -1 }, failure = 0;
 	unsigned long long starttime;
 	uint64_t token = 1;
@@ -746,18 +778,14 @@ static int start_instance(const tgbs_domain_spec_t *spec, struct rootfs_plan *ro
 			goto fail;
 	if (bind_mount_plan_prepare(&binds) != 0)
 		goto fail;
+	if (domain_path(DOMAIN_ROOT, spec->name, "control.sock", path) != 0)
+		goto fail;
+	self_socket_fd = clone_readonly_mount(path);
+	if (self_socket_fd < 0)
+		goto fail;
 	if (spec->privileged) {
-		struct mount_attr attributes = {
-			.attr_set = MOUNT_ATTR_RDONLY | MOUNT_ATTR_NOSUID | MOUNT_ATTR_NODEV |
-				MOUNT_ATTR_NOEXEC,
-			.propagation = MS_PRIVATE,
-		};
-
-		management_fd = (int)syscall(SYS_open_tree, AT_FDCWD, DOMAIN_ROOT,
-			OPEN_TREE_CLONE | OPEN_TREE_CLOEXEC);
-		if (management_fd < 0 ||
-		    syscall(SYS_mount_setattr, management_fd, "", AT_EMPTY_PATH, &attributes,
-			    sizeof(attributes)) != 0)
+		management_fd = clone_readonly_mount(DOMAIN_ROOT);
+		if (management_fd < 0)
 			goto fail;
 	}
 	topology_fd = channel_topology_lock(1);
@@ -799,8 +827,9 @@ static int start_instance(const tgbs_domain_spec_t *spec, struct rootfs_plan *ro
 			child_fail(error_pipe[1], length < 0 ? errno : EIO);
 		close(startup_fd);
 		if (setup_container_mounts(&channels, rootfs, &binds) != 0 ||
-		    setup_domain_identity(spec->name) != 0)
+		    setup_domain_identity(spec->name) != 0 || setup_self_socket(self_socket_fd) != 0)
 			child_fail(error_pipe[1], errno);
+		close(self_socket_fd);
 		if (management_fd >= 0) {
 			if (mkdir(DOMAIN_ROOT, 0755) != 0 ||
 			    move_mount_to_path(management_fd, DOMAIN_ROOT) != 0)
@@ -843,6 +872,8 @@ out:
 		close(cgroup_fd);
 	if (management_fd >= 0)
 		close(management_fd);
+	if (self_socket_fd >= 0)
+		close(self_socket_fd);
 	channel_mount_plan_close(&channels);
 	bind_mount_plan_close(&binds);
 	channel_topology_unlock(topology_fd);
@@ -852,6 +883,55 @@ out:
 		return -1;
 	}
 	return 0;
+}
+
+static int request_error(const struct domain_request *request, size_t size,
+			 const struct domain_peer *peer)
+{
+	unsigned int flags = request->flags;
+
+	if (request->version != 1 || request->reserved)
+		return EINVAL;
+	if (request->operation == DOMAIN_RESET) {
+		if (size || (flags & ~(TGBS_RESET_KEEP | TGBS_DOMAIN_SELF | TGBS_RESET_HOST)))
+			return EINVAL;
+		if (flags & TGBS_RESET_HOST) {
+			if (flags != TGBS_RESET_HOST || request->generation)
+				return EINVAL;
+			return peer->own_domain && peer->role == DOMAIN_PEER_PRIVILEGED ? 0 : EPERM;
+		}
+	} else if ((request->operation == DOMAIN_KILL && size) ||
+		   (flags && (flags != TGBS_DOMAIN_SELF ||
+			      (request->operation != DOMAIN_KILL && request->operation != DOMAIN_PAUSE)))) {
+		return EINVAL;
+	}
+	if (flags & TGBS_DOMAIN_SELF) {
+		if (size || request->generation)
+			return EINVAL;
+		return peer->own_domain ? 0 : EPERM;
+	}
+	if (!peer->same_uid || peer->role == DOMAIN_PEER_STANDARD ||
+	    (request->operation == DOMAIN_KILL && peer->role != DOMAIN_PEER_HOST))
+		return EPERM;
+	return 0;
+}
+
+static int reboot_host(void)
+{
+	char *const argv[] = { "reboot", NULL };
+	char *const env[] = { "PATH=/usr/sbin:/usr/bin:/sbin:/bin", NULL };
+	pid_t child, result;
+	int status;
+	int error = posix_spawn(&child, "/sbin/reboot", NULL, NULL, argv, env);
+
+	if (error)
+		return error;
+	do {
+		result = waitpid(child, &status, 0);
+	} while (result < 0 && errno == EINTR);
+	if (result < 0)
+		return errno;
+	return WIFEXITED(status) && WEXITSTATUS(status) == 0 ? 0 : EIO;
 }
 
 int tgbs_domain_run(const tgbs_domain_spec_t *spec, tgbs_exit_status_t *status)
@@ -960,7 +1040,7 @@ int tgbs_domain_run(const tgbs_domain_spec_t *spec, tgbs_exit_status_t *status)
 			break;
 		}
 		if (fds[2].revents & POLLIN) {
-			client = domain_control_accept(listener);
+			client = domain_control_accept(listener, spec->name);
 			if (client < 0 && errno != EAGAIN && errno != EWOULDBLOCK &&
 			    errno != EINTR && errno != ECONNABORTED && errno != EPERM)
 				goto fail;
@@ -968,21 +1048,16 @@ int tgbs_domain_run(const tgbs_domain_spec_t *spec, tgbs_exit_status_t *status)
 		}
 		if (fds[3].revents) {
 			struct domain_request *request = &message->request;
-			enum domain_peer role;
+			struct domain_peer peer;
 			size_t size;
 			int error = 0;
 
-			if (domain_control_receive(client, message, &size, &role) != 0) {
+			if (domain_control_receive(client, spec->name, message, &size, &peer) != 0) {
 				if (errno == EAGAIN || errno == EWOULDBLOCK)
 					continue;
 				error = errno;
-			} else if (request->version != 1 || request->reserved ||
-				   (request->operation == DOMAIN_RESET ?
-				    (request->flags & ~TGBS_RESET_KEEP) || size : request->flags) ||
-				   (request->operation == DOMAIN_KILL && size)) {
-				error = EINVAL;
-			} else if (request->operation == DOMAIN_KILL && role != DOMAIN_PEER_HOST) {
-				error = EPERM;
+			} else {
+				error = request_error(request, size, &peer);
 			}
 			if (error) {
 				domain_control_reply(client, error);
@@ -997,7 +1072,14 @@ int tgbs_domain_run(const tgbs_domain_spec_t *spec, tgbs_exit_status_t *status)
 				client = -1;
 				continue;
 			}
-			if (request->generation != generation)
+			if (request->operation == DOMAIN_RESET && (request->flags & TGBS_RESET_HOST)) {
+				domain_control_reply(client, reboot_host());
+				client = -1;
+				continue;
+			}
+			/* A self request has already been tied to the live instance by
+			 * the sender's cgroup and PID namespace. */
+			if (!(request->flags & TGBS_DOMAIN_SELF) && request->generation != generation)
 				error = EBUSY;
 			else if (flock(operation_fd, LOCK_EX | LOCK_NB) != 0)
 				error = errno == EWOULDBLOCK ? EBUSY : errno;

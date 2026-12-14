@@ -4,32 +4,23 @@
  * Resource control for active TGBS domains, extracted from tgbsctl.
  *
  * Resource operations hold the per-domain operation lock, then act directly
- * on cgroupfs after checking ownership and readiness. Reset and named kill
- * are requests to the domain runner, which owns lifecycle cleanup.
+ * on cgroupfs after checking ownership and readiness. Lifecycle operations
+ * and self-pause go through the domain runner.
  */
 
 #define _GNU_SOURCE
 #include "internal.h"
 
 #include <errno.h>
-#include <fcntl.h>
-#include <linux/magic.h>
-#include <linux/nsfs.h>
 #include <sched.h>
 #include <stdio.h>
 #include <stdlib.h>
 #include <string.h>
 #include <sys/stat.h>
-#include <sys/ioctl.h>
-#include <sys/reboot.h>
-#include <sys/vfs.h>
 #include <unistd.h>
 
 #define FREEZE_RETRIES 500
 #define FREEZE_RETRY_US 10000
-
-/* PID_NS_INIT_INO in Linux's nsfs UAPI, also for older libc headers. */
-#define INITIAL_PIDNS_INO ((ino_t)0xEFFFFFFCU)
 
 static int require_domain(const char *name)
 {
@@ -89,36 +80,6 @@ static int kill_domain(const char *name)
 	}
 
 	return cgroup_kill(name);
-}
-
-int tgbs_domain_kill_self(void)
-{
-	struct statfs fs;
-	struct stat st;
-	int fd = open("/proc/self/ns/pid", O_RDONLY | O_CLOEXEC);
-	if (fd < 0) {
-		return -1;
-	}
-
-	/* Fail closed if procfs does not give us a real PID namespace handle.
-	 * PID namespace membership cannot change during a process's lifetime. */
-	int error = 0;
-	if (fstatfs(fd, &fs) != 0 || fstat(fd, &st) != 0) {
-		error = errno;
-	} else if (fs.f_type != NSFS_MAGIC || ioctl(fd, NS_GET_NSTYPE) != CLONE_NEWPID) {
-		error = EINVAL;
-	} else if (st.st_ino == INITIAL_PIDNS_INO) {
-		error = EPERM;
-	}
-	close(fd);
-	if (error) {
-		errno = error;
-		return -1;
-	}
-
-	/* In a child PID namespace this forcibly terminates its init and all
-	 * remaining processes. It never powers off or restarts the machine. */
-	return reboot(RB_POWER_OFF);
 }
 
 static int freeze_domain(const char *name, int freeze)
@@ -430,10 +391,29 @@ static int control_finish(int lock, int result)
 	return result;
 }
 
+static int request_self(unsigned int operation, unsigned int flags)
+{
+	if (!tgbs_is_domain()) {
+		errno = EPERM;
+		return -1;
+	}
+	return domain_control_request(NULL, operation, TGBS_DOMAIN_SELF | flags);
+}
+
 int tgbs_domain_reset(const char *name, unsigned int flags)
 {
-	if (flags & ~TGBS_RESET_KEEP) {
+	unsigned int scope = flags & (TGBS_DOMAIN_SELF | TGBS_RESET_HOST);
+
+	if ((flags & ~(TGBS_RESET_KEEP | TGBS_DOMAIN_SELF | TGBS_RESET_HOST)) ||
+	    (scope && name) || (!scope && !valid_domain_name(name)) ||
+	    ((flags & TGBS_RESET_HOST) && flags != TGBS_RESET_HOST)) {
 		errno = EINVAL;
+		return -1;
+	}
+	if (scope == TGBS_DOMAIN_SELF)
+		return request_self(DOMAIN_RESET, flags & TGBS_RESET_KEEP);
+	if (scope == TGBS_RESET_HOST && !tgbs_is_privileged_domain()) {
+		errno = EPERM;
 		return -1;
 	}
 	return domain_control_request(name, DOMAIN_RESET, flags);
@@ -456,6 +436,11 @@ int tgbs_domain_kill(const char *name)
 		return -1;
 	int result = kill_domain(name);
 	return lock >= 0 ? control_finish(lock, result) : result;
+}
+
+int tgbs_domain_kill_self(void)
+{
+	return request_self(DOMAIN_KILL, 0);
 }
 
 /* Called with the target's operation lock held, either locally or by its
@@ -532,6 +517,11 @@ static int resource_command(const char *name, unsigned int operation,
 int tgbs_domain_pause(const char *name)
 {
 	return resource_command(name, DOMAIN_PAUSE, NULL, 0);
+}
+
+int tgbs_domain_pause_self(void)
+{
+	return request_self(DOMAIN_PAUSE, 0);
 }
 
 int tgbs_domain_resume(const char *name)

@@ -95,25 +95,31 @@ int tgbs_domain_exec(const char *name, const tgbs_exec_spec_t *spec,
  * For an orphaned domain, only terminates its processes. */
 int tgbs_domain_kill(const char *name);
 enum {
+    TGBS_DOMAIN_SELF = 1U << 1,
+    TGBS_RESET_HOST = 1U << 2,
     TGBS_RESET_KEEP = 1U << 0
 };
 /* Restart with the initial resource contract, or the current
  * contract with TGBS_RESET_KEEP. Blocks until exec succeeds or startup fails.
  * On restart failure, run remains alive in RESET_FAILED for retry or kill;
  * KEEP then uses the last complete contract saved before stopping processes.
+ * Pass NULL as name with TGBS_DOMAIN_SELF or TGBS_RESET_HOST.
+ * TGBS_DOMAIN_SELF restarts the calling domain and can be combined with
+ * TGBS_RESET_KEEP. Once the reset stops its processes, the caller cannot
+ * receive the result. TGBS_RESET_HOST asks the host init to reboot the
+ * system and is authorized only from a privileged domain.
  * Entry arguments and binds come from the original run; reusable storage
  * is retained until its configured store is lost (reboot for tmpfs);
  * ephemeral storage and private volatile mounts are recreated.
  * Resource operations concurrent with reset return EBUSY. */
 int tgbs_domain_reset(const char *name, unsigned int flags);
-/* Terminate the caller's PID namespace, including PID 1 and attached
- * executions, using namespace-local reboot(POWER_OFF). Requires CAP_SYS_BOOT
- * in the namespace's owning user namespace (root by default). Never returns
- * on success; returns -1 with errno on failure. Refuses the initial PID
- * namespace with EPERM. The domain runner performs normal domain cleanup;
- * its wait status reports SIGINT, as specified for namespace POWER_OFF. */
+/* Ask the calling domain's runner to terminate the entire domain and clean
+ * up. The requesting process is terminated on success. */
 int tgbs_domain_kill_self(void);
 int tgbs_domain_pause(const char *name);
+/* Pause the calling domain. On success the caller can continue after an
+ * external controller resumes the domain. */
+int tgbs_domain_pause_self(void);
 int tgbs_domain_resume(const char *name);
 int tgbs_domain_set_runtime(const char *name, uint64_t runtime_us);
 /* One value per possible CPU, including offline CPUs, in ascending ID order.

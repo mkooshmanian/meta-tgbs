@@ -50,13 +50,13 @@ static int socket_address(const char *name, struct sockaddr_un *address)
 	char path[PATH_MAX];
 	int directory;
 
-	if (!valid_domain_name(name)) {
+	if (name && !valid_domain_name(name)) {
 		errno = EINVAL;
 		return -1;
 	}
-	if (domain_path(DOMAIN_ROOT, name, "", path) != 0)
+	if (name && domain_path(DOMAIN_ROOT, name, "", path) != 0)
 		return -1;
-	directory = open(path, O_RDONLY | O_DIRECTORY | O_CLOEXEC | O_NOFOLLOW);
+	directory = open(name ? path : RUN_ROOT, O_RDONLY | O_DIRECTORY | O_CLOEXEC | O_NOFOLLOW);
 	if (directory < 0)
 		return -1;
 	memset(address, 0, sizeof(*address));
@@ -77,7 +77,7 @@ int domain_control_listen(const char *name)
 	fd = socket(AF_UNIX, SOCK_SEQPACKET | SOCK_CLOEXEC | SOCK_NONBLOCK, 0);
 	if (fd < 0 || setsockopt(fd, SOL_SOCKET, SO_PASSCRED, &enabled, sizeof(enabled)) != 0 ||
 	    bind(fd, (struct sockaddr *)&address, sizeof(address)) != 0 ||
-	    fchmodat(directory, "control.sock", 0600, 0) != 0 || listen(fd, 8) != 0) {
+	    fchmodat(directory, "control.sock", 0666, 0) != 0 || listen(fd, 8) != 0) {
 		saved = errno;
 		if (fd >= 0)
 			close(fd);
@@ -95,16 +95,11 @@ static int peer_credentials(int fd, struct ucred *peer)
 
 	if (getsockopt(fd, SOL_SOCKET, SO_PEERCRED, peer, &length) != 0)
 		return -1;
-	if (length != sizeof(*peer) || peer->uid != geteuid()) {
+	if (length != sizeof(*peer)) {
 		errno = EPERM;
 		return -1;
 	}
 	return 0;
-}
-
-int domain_control_accept(int listener)
-{
-	return accept4(listener, NULL, NULL, SOCK_CLOEXEC | SOCK_NONBLOCK);
 }
 
 static int pid_namespace(pid_t pid)
@@ -128,7 +123,8 @@ int domain_has_privileged_marker(const char *root, const char *name, struct stat
 		lstat(path, marker) == 0 && S_ISREG(marker->st_mode) && !(marker->st_mode & 022);
 }
 
-static int privileged_peer(pid_t pid, const struct stat *peer_ns)
+static int domain_peer(pid_t pid, const struct stat *peer_ns, const char *target,
+		       struct domain_peer *identity)
 {
 	char path[PATH_MAX], cgroup[sizeof("0::/") + TGBS_DOMAIN_NAME_SIZE];
 	const char *name = cgroup + sizeof("0::/") - 1;
@@ -141,7 +137,6 @@ static int privileged_peer(pid_t pid, const struct stat *peer_ns)
 	if (read_text(path, cgroup, sizeof(cgroup)) != 0 ||
 	    strncmp(cgroup, "0::/", sizeof("0::/") - 1) != 0 ||
 	    !valid_domain_name(name) ||
-	    !domain_has_privileged_marker(DOMAIN_ROOT, name, &marker) || marker.st_uid != geteuid() ||
 	    read_main_meta(DOMAIN_ROOT, name, &leader, &recorded) != 0)
 		return 0;
 
@@ -151,10 +146,16 @@ static int privileged_peer(pid_t pid, const struct stat *peer_ns)
 	match = fstat(ns, &leader_ns) == 0 && same_namespace(peer_ns, &leader_ns) &&
 		read_starttime(leader, &actual) == 0 && actual == recorded;
 	close(ns);
+	if (match) {
+		identity->role = domain_has_privileged_marker(DOMAIN_ROOT, name, &marker) &&
+			marker.st_uid == geteuid() ? DOMAIN_PEER_PRIVILEGED : DOMAIN_PEER_STANDARD;
+		identity->own_domain = strcmp(target, name) == 0;
+	}
 	return match;
 }
 
-static int authorize_peer(int client, pid_t sender, enum domain_peer *role)
+static int authorize_peer(int client, pid_t sender, const char *target,
+			  struct domain_peer *identity)
 {
 	struct ucred peer;
 	struct stat host_ns, peer_ns;
@@ -172,12 +173,13 @@ static int authorize_peer(int client, pid_t sender, enum domain_peer *role)
 	ns = pid_namespace(peer.pid);
 	if (ns < 0 || fstat(ns, &peer_ns) != 0 || stat("/proc/self/ns/pid", &host_ns) != 0)
 		goto out;
+	*identity = (struct domain_peer){ .same_uid = peer.uid == geteuid() };
 	if (same_namespace(&peer_ns, &host_ns)) {
-		*role = DOMAIN_PEER_HOST;
-		allowed = 1;
-	} else if (privileged_peer(peer.pid, &peer_ns)) {
-		*role = DOMAIN_PEER_PRIVILEGED;
-		allowed = 1;
+		identity->role = DOMAIN_PEER_HOST;
+		allowed = identity->same_uid;
+	} else {
+		allowed = domain_peer(peer.pid, &peer_ns, target, identity) &&
+			(identity->same_uid || identity->own_domain);
 	}
 	if (poll(&live, 1, 0) != 0)
 		allowed = 0;
@@ -194,8 +196,27 @@ out:
 	return 0;
 }
 
-int domain_control_receive(int client, struct domain_message *message, size_t *size,
-			   enum domain_peer *role)
+int domain_control_accept(int listener, const char *target)
+{
+	int client = accept4(listener, NULL, NULL, SOCK_CLOEXEC | SOCK_NONBLOCK);
+	struct domain_peer identity;
+	struct ucred peer;
+
+	if (client < 0)
+		return -1;
+	/* Only members of the target domain may use the socket with a
+	 * different UID. Drop other such callers before waiting for a request. */
+	if (peer_credentials(client, &peer) != 0 ||
+	    (peer.uid != geteuid() && authorize_peer(client, peer.pid, target, &identity) != 0)) {
+		close(client);
+		errno = EPERM;
+		return -1;
+	}
+	return client;
+}
+
+int domain_control_receive(int client, const char *target, struct domain_message *message,
+			   size_t *size, struct domain_peer *peer)
 {
 	union {
 		struct cmsghdr align;
@@ -236,7 +257,7 @@ int domain_control_receive(int client, struct domain_message *message, size_t *s
 		errno = EINVAL;
 		return -1;
 	}
-	if (authorize_peer(client, sender, role) != 0)
+	if (authorize_peer(client, sender, target, peer) != 0)
 		return -1;
 	*size = (size_t)length - sizeof(message->request);
 	return 0;
@@ -307,6 +328,8 @@ int domain_control_call(const char *name, unsigned int operation, unsigned int f
 	int fd = -1, error = 0, reset_error, probe = -1, directory;
 	struct ucred peer;
 	ssize_t length;
+	int own_socket = (flags & TGBS_DOMAIN_SELF) ||
+		(operation == DOMAIN_RESET && (flags & TGBS_RESET_HOST));
 
 	if (size > DOMAIN_CONTROL_DATA_MAX || capacity > DOMAIN_CONTROL_DATA_MAX) {
 		errno = EINVAL;
@@ -317,10 +340,10 @@ int domain_control_call(const char *name, unsigned int operation, unsigned int f
 			return -1;
 		name = caller;
 	}
-	directory = socket_address(name, &address);
+	directory = socket_address(own_socket ? NULL : name, &address);
 	if (directory < 0)
 		return -1;
-	if (operation != DOMAIN_INSPECT) {
+	if (operation != DOMAIN_INSPECT && !own_socket) {
 		int delegated = tgbs_is_privileged_domain();
 
 		if (!delegated) {
@@ -345,6 +368,10 @@ int domain_control_call(const char *name, unsigned int operation, unsigned int f
 	if (fd < 0 || connect(fd, (struct sockaddr *)&address, sizeof(address)) != 0 ||
 	    peer_credentials(fd, &peer) != 0) {
 		error = errno;
+		goto out;
+	}
+	if (peer.uid != (own_socket ? 0 : geteuid())) {
+		error = EPERM;
 		goto out;
 	}
 	do {

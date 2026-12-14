@@ -15,10 +15,8 @@
 
 int cmd_kill(const char *name)
 {
-    if (!strcmp(name, "--self")) {
-        tgbs_domain_kill_self();
-        return cli_error("kill own domain");
-    }
+    if (!strcmp(name, "--self"))
+        return tgbs_domain_kill_self() ? cli_error("kill own domain") : 0;
     if (tgbs_domain_kill(name)) return cli_error("kill domain");
     printf("tgbsctl: stopped %s\n", name);
     return 0;
@@ -26,17 +24,23 @@ int cmd_kill(const char *name)
 
 int cmd_freeze(const char *name, int freeze)
 {
+    if (freeze && !strcmp(name, "--self"))
+        return tgbs_domain_pause_self() ? cli_error("pause own domain") : 0;
     int rc = freeze ? tgbs_domain_pause(name) : tgbs_domain_resume(name);
     if (rc) return cli_error(freeze ? "pause domain" : "resume domain");
     printf("tgbsctl: %s %s\n", freeze ? "paused" : "resumed", name);
     return 0;
 }
 
-int cmd_reset(const char *name, int keep)
+int cmd_reset(const char *name, unsigned int flags)
 {
-    if (tgbs_domain_reset(name, keep ? TGBS_RESET_KEEP : 0))
-        return cli_error("reset domain");
-    printf("tgbsctl: reset %s with %s resource contract\n", name, keep ? "current" : "initial");
+    if (tgbs_domain_reset(name, flags))
+        return cli_error(flags & TGBS_RESET_HOST ? "reboot host" : "reset domain");
+    if (flags & TGBS_RESET_HOST)
+        puts("tgbsctl: host reboot requested");
+    else if (name)
+        printf("tgbsctl: reset %s with %s resource contract\n", name,
+               flags & TGBS_RESET_KEEP ? "current" : "initial");
     return 0;
 }
 

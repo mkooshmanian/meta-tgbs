@@ -36,23 +36,30 @@ struct domain_message {
 	_Alignas(uint64_t) unsigned char data[DOMAIN_CONTROL_DATA_MAX];
 };
 
-enum domain_peer {
-	DOMAIN_PEER_HOST,
-	DOMAIN_PEER_PRIVILEGED
+enum domain_peer_role {
+	DOMAIN_PEER_STANDARD,
+	DOMAIN_PEER_PRIVILEGED,
+	DOMAIN_PEER_HOST
+};
+
+struct domain_peer {
+	enum domain_peer_role role;
+	int own_domain; /* Caller belongs to the domain served by this runner. */
+	int same_uid;   /* Caller and runner have the same effective UID. */
 };
 
 /* The runner and resource setters share this advisory operation lock.
  * It is separate from the storage lock retained throughout domain lifetime. */
 int domain_operation_lock(const char *name);
 int domain_control_listen(const char *name);
-int domain_control_accept(int listener);
+int domain_control_accept(int listener, const char *target);
 int domain_has_privileged_marker(const char *root, const char *name, struct stat *marker);
 int domain_control_request(const char *name, unsigned int operation, unsigned int flags);
 int domain_control_call(const char *name, unsigned int operation, unsigned int flags,
 			const void *data, size_t size, void *reply, size_t capacity,
 			size_t *reply_size);
-int domain_control_receive(int client, struct domain_message *message, size_t *size,
-			   enum domain_peer *role);
+int domain_control_receive(int client, const char *target, struct domain_message *message,
+			   size_t *size, struct domain_peer *peer);
 void domain_control_reply_data(int client, int error, const void *data, size_t size);
 void domain_control_reply(int client, int error);
 int domain_resource_apply(const char *name, unsigned int operation,
